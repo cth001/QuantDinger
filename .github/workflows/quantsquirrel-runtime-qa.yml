@@ -1,0 +1,30 @@
+# SPDX-FileCopyrightText: 2026 QuantSquirrel contributors
+# SPDX-License-Identifier: Apache-2.0
+name: QuantSquirrel isolated runtime QA
+on:
+  push:
+    branches: [feature/quantsquirrel-technical-baseline-v1]
+permissions:
+  contents: read
+concurrency:
+  group: quantsquirrel-isolated-runtime-qa
+  cancel-in-progress: true
+jobs:
+  runtime:
+    if: github.repository == 'cth001/QuantDinger'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - name: Checkout backend candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Checkout exact public frontend candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: cth001/QuantDinger-Vue
+          ref: ef85c3d19c6de672e485330c339c4224408b743d
+          path: QuantDinger-Vue
+          persist-credentials: false
+      - name: Run isolated runtime QA
+        run: bash scripts/qa/quantsquirrel-runtime.sh
