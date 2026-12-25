@@ -191,7 +191,7 @@ def get_brand_config():
     label entirely from backend ENV vars so operators can rebrand a deployment
     by editing ``.env`` (or the Settings page) — no frontend rebuild required.
 
-    Empty ENV values fall back to the bundled QuantDinger defaults so a fresh
+    Empty ENV values fall back to the bundled QuantSquirrel defaults so a fresh
     install still ships with working links instead of blanks.
     """
     config = build_brand_config()

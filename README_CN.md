@@ -1,3 +1,12 @@
+<!-- QuantSquirrel branding migration V1.0; upstream documentation preserved below. -->
+<div align="center"><img src="docs/brand/readme-banner.png" alt="QuantSquirrel" width="960"></div>
+
+# QuantSquirrel — 智能量化交易平台
+
+基于 [QuantDinger](https://github.com/OpenByteInc/QuantDinger) 的独立二次开发项目，保留原作者、许可证和上游项目文档。以下上游服务链接并非 QuantSquirrel 运营或背书的服务。参见[技术基线](docs/brand/TECHNICAL_BASELINE_CN.md)。
+
+---
+
 <!-- README source: sha256:01ea9f9ed634c43eb560b91544c99355da2a0483092a2d08bf1dac17109b8901 -->
 
 <div align="center">

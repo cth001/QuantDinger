@@ -1,3 +1,12 @@
+<!-- QuantSquirrel branding migration V1.0; upstream documentation preserved below. -->
+<div align="center"><img src="docs/brand/readme-banner.png" alt="QuantSquirrel" width="960"></div>
+
+# QuantSquirrel — AI-powered quantitative trading platform
+
+Independent derivative of [QuantDinger](https://github.com/OpenByteInc/QuantDinger); the original authors, license and upstream project documentation are retained. The following upstream links and services are not operated or endorsed by QuantSquirrel. See [technical baseline](docs/brand/TECHNICAL_BASELINE.md).
+
+---
+
 <div align="center">
   <a id="top"></a>
   <p>
