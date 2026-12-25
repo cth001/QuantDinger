@@ -47,17 +47,27 @@ for key, value in values.items():
         print(f"::add-mask::{value}")
 Path(".env").write_text("".join(f"{k}={v}\n" for k, v in values.items()))
 PY
+# The application owns the mounted .env after initialization. Keep a separate,
+# runner-private interpolation file so subsequent Compose commands do not need
+# to read or change the application's protected configuration.
+QA_COMPOSE_ENV=$(mktemp "${RUNNER_TEMP:?}/qs-compose-env.XXXXXX")
+cp .env "$QA_COMPOSE_ENV"
+export QA_COMPOSE_ENV
 cat > .qs-ci-compose.yml <<'YAML'
 # All application containers must use the isolated network; do not loosen seccomp.
 networks:
   quantdinger-network:
     internal: true
 YAML
-dc() { docker compose --project-name "$COMPOSE_PROJECT_NAME" -f docker-compose.yml -f docker-compose.build.yml -f .qs-ci-compose.yml --profile mcp "$@"; }
+dc() { docker compose --env-file "$QA_COMPOSE_ENV" --project-name "$COMPOSE_PROJECT_NAME" -f docker-compose.yml -f docker-compose.build.yml -f .qs-ci-compose.yml --profile mcp "$@"; }
 cleanup() {
   set +e
-  dc down --volumes --remove-orphans >/dev/null 2>&1
-  rm -f .env .qs-ci-compose.yml
+  if dc down --volumes --remove-orphans >/dev/null 2>&1; then
+    echo 'QA Compose cleanup completed'
+  else
+    echo 'QA Compose cleanup did not complete; ephemeral runner will be discarded'
+  fi
+  rm -f .env .qs-ci-compose.yml "$QA_COMPOSE_ENV"
 }
 trap cleanup EXIT
 # Record host Landlock ABI, not just kernel version.
@@ -115,7 +125,7 @@ echo '=== Compose services ==='
 # No externally reachable service, no production connection, no real orders.
 services=(postgres redis redis-jobs kafka kafka-init migration backend chart-stream trading-worker kafka-audit-worker strategy-dispatcher-worker strategy-evaluator-worker scheduler-worker celery-worker celery-backtest-worker celery-beat frontend mcp)
 if dc up -d --no-build --wait --wait-timeout 420 "${services[@]}"; then
-  dc ps --format 'table {{.Service}}\t{{.State}}\t{{.Health}}'
+  dc ps --format 'table {{.Service}}\t{{.State}}\t{{.Status}}'
   dc exec -T backend python - <<'PY' || fail=1
 import json, urllib.request
 for path in ("/api/health", "/api/settings/brand-config"):
@@ -131,8 +141,9 @@ PY
   dc exec -T postgres createdb -U qs_ci qs_ci_ledger || fail=1
   export QD_TEST_VIRTUAL_PG_DSN
   QD_TEST_VIRTUAL_PG_DSN=$(python3 - <<'PY'
+import os
 from pathlib import Path
-d=dict(line.split("=",1) for line in Path(".env").read_text().splitlines())
+d=dict(line.split("=",1) for line in Path(os.environ["QA_COMPOSE_ENV"]).read_text().splitlines())
 print(f'postgresql://qs_ci:{d["POSTGRES_PASSWORD"]}@postgres:5432/qs_ci_ledger')
 PY
 )
@@ -149,7 +160,7 @@ PY
     grep -Fx '0|0' || fail=1
 else
   echo 'Compose required services did not reach readiness'
-  dc ps -a --format 'table {{.Service}}\t{{.State}}\t{{.Health}}'
+  dc ps -a --format 'table {{.Service}}\t{{.State}}\t{{.Status}}'
   fail=1
 fi
 echo "QA exit status: $fail"
