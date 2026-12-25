@@ -13,24 +13,24 @@ from .operations import SCHEMA as OPERATIONS_SCHEMA
 from .billing import SCHEMA as BILLING_SCHEMA
 
 
-def _product_schema_with_brand_defaults():
-    """Use the public brand defaults without changing authentication settings."""
-    groups = dict(PRODUCT_SCHEMA)
+def _bind_product_brand_defaults():
+    """Bind the public brand defaults once, preserving original schema ownership.
+
+    Only branding metadata is updated; authentication and other product groups
+    remain untouched. Both the public endpoint and administrator schema use the
+    same source of truth for brand defaults.
+    """
     for name in ("brand", "contact", "social"):
-        group = PRODUCT_SCHEMA[name]
-        items = []
-        for item in group["items"]:
+        for item in PRODUCT_SCHEMA[name]["items"]:
             field = item["key"].removeprefix("BRAND_").lower()
             if item["key"].startswith("BRAND_") and field in BRAND_DEFAULTS:
-                items.append({**item, "default": BRAND_DEFAULTS[field]})
-            else:
-                items.append(dict(item))
-        groups[name] = {**group, "items": items}
-    return groups
+                item["default"] = BRAND_DEFAULTS[field]
 
+
+_bind_product_brand_defaults()
 
 CONFIG_SCHEMA = {
-    **_product_schema_with_brand_defaults(),
+    **PRODUCT_SCHEMA,
     **AI_SCHEMA,
     **TRADING_SCHEMA,
     **RESEARCH_SCHEMA,

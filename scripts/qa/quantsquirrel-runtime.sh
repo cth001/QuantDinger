@@ -101,7 +101,8 @@ offline() {
     -e SKIP_STARTUP_HOOKS=1 quantsquirrel-test-ci:qa -m pytest -q --timeout=120 "$@"
 }
 echo '=== Kernel sandbox + backtest ==='
-offline tests/test_branding_config.py tests/test_sandbox_numpy_file_io.py \
+offline tests/test_branding_config.py tests/test_settings_schema_boundaries.py tests/test_settings_secret_masking.py \
+  tests/test_sandbox_numpy_file_io.py \
   tests/test_strategy_sandbox_lifecycle.py tests/test_strategy_runtime_process_isolation.py \
   tests/test_strategy_api_compile_isolation.py tests/test_agent_backtest_batch.py::test_batch_executes_real_engine_with_shared_frames \
   tests/test_agent_backtest_persistence.py tests/test_backtest_replay.py || fail=1
