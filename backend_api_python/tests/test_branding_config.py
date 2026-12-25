@@ -50,3 +50,22 @@ def test_admin_brand_defaults_share_public_source_without_auth_mutation():
     # Unrelated groups are not rewritten, including authentication.
     for group_name in ("auth", "features", "legal"):
         assert CONFIG_SCHEMA[group_name] is PRODUCT_SCHEMA[group_name]
+
+
+def test_deployment_templates_have_public_brand_defaults():
+    from pathlib import Path
+    from app.services.settings.branding import BRAND_DEFAULTS
+
+    backend = Path(__file__).resolve().parents[1]
+    for template in (backend.parent / ".env.example", backend / "env.example"):
+        # The backend container does not include the repository root template.
+        # The workflow also checks that template in the checkout before build.
+        if not template.is_file():
+            assert template == backend.parent / ".env.example"
+            continue
+        entries = dict(
+            line.split("=", 1) for line in template.read_text(encoding="utf-8").splitlines()
+            if line.startswith("BRAND_")
+        )
+        for field, value in BRAND_DEFAULTS.items():
+            assert entries["BRAND_" + field.upper()] == value

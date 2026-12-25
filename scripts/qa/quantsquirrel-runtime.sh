@@ -25,6 +25,8 @@ values = {
     "REDIS_PASSWORD": secrets.token_hex(24),
     "CELERY_REDIS_PASSWORD": secrets.token_hex(24),
     "QUANTDINGER_MCP_AUTH_TOKEN": secrets.token_hex(32),
+    # Random, unregistered and never usable against a real Agent Gateway.
+    "QUANTDINGER_AGENT_TOKEN": secrets.token_hex(32),
     "LIVE_TRADING_ENABLED": "false",
     "BROKER_ACCOUNTS_ENABLED": "false",
     "AGENT_GATEWAY_ENABLED": "false",
@@ -137,6 +139,17 @@ for path in ("/api/health", "/api/settings/brand-config"):
         print(path, "HTTP 200")
 PY
   dc exec -T frontend curl -fsS http://127.0.0.1/health >/dev/null || fail=1
+  # Check that the MCP service is running and its HTTP authentication is enforced.
+  dc exec -T mcp python - <<'PY_MCP' || fail=1
+import urllib.request, urllib.error
+try:
+    urllib.request.urlopen("http://127.0.0.1:7800/mcp", timeout=15)
+except urllib.error.HTTPError as err:
+    assert err.code in (401, 403), err.code
+    print("MCP unauthenticated request rejected", err.code)
+else:
+    raise AssertionError("MCP endpoint accepted unauthenticated request")
+PY_MCP
   # Real PostgreSQL transactions using a separate test DB; network remains internal.
   dc exec -T postgres createdb -U qs_ci qs_ci_ledger || fail=1
   export QD_TEST_VIRTUAL_PG_DSN
