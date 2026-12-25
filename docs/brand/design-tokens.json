@@ -1,0 +1,62 @@
+{
+  "version": "1.0",
+  "brand": {
+    "name": "QuantSquirrel",
+    "nameZh": "智能量化交易平台",
+    "tagline": "Intelligence in Motion.",
+    "color": {
+      "midnightNavy": "#081525",
+      "institutionalBlue": "#142D4E",
+      "brandCoral": "#F18A9B",
+      "intelligenceTeal": "#48C7C5",
+      "platinumWhite": "#F5F7FA"
+    }
+  },
+  "semantic": {
+    "dark": {
+      "background": "#081525",
+      "surface": "#142D4E",
+      "text": "#F5F7FA",
+      "accent": "#48C7C5",
+      "brand": "#F18A9B",
+      "textOnAccent": "#081525"
+    },
+    "light": {
+      "background": "#F5F7FA",
+      "surface": "#FFFFFF",
+      "text": "#081525",
+      "accent": "#142D4E",
+      "brand": "#F18A9B",
+      "textOnAccent": "#F5F7FA"
+    }
+  },
+  "proposed": {
+    "market": {
+      "up": "#167548",
+      "down": "#B4233A",
+      "upOnDark": "#65DCA0",
+      "downOnDark": "#FF8391",
+      "neutral": "#8292A6"
+    },
+    "font": {
+      "sans": "Inter, system-ui, -apple-system, \"Segoe UI\", \"Noto Sans SC\", sans-serif",
+      "mono": "\"IBM Plex Mono\", ui-monospace, monospace"
+    },
+    "radiusPx": {
+      "sm": 4,
+      "md": 8,
+      "lg": 16
+    },
+    "spacingPx": [
+      4,
+      8,
+      12,
+      16,
+      24,
+      32,
+      48,
+      64
+    ]
+  },
+  "note": "Brand colors from approved board labels; semantic/product and market tokens are proposed, not user-approved. Market up/down configurable by locale; use text and directional cues, not color alone."
+}

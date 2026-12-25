@@ -1,3 +1,14 @@
+<!-- Modified by QuantSquirrel branding migration V1.0. -->
+<div align="center"><img src="docs/brand/readme-banner.png" alt="QuantSquirrel" width="960"></div>
+
+# QuantSquirrel — 智能量化交易平台
+
+Independent branding derivative of [QuantDinger](https://github.com/OpenByteInc/QuantDinger). Original authors and license retained. Not an official deployment or endorsement by the upstream project.
+
+The notes below are **upstream documentation** (including screenshots, hosted services, image references and installation commands), not a QuantSquirrel service or release. For the branded local build see [migration guide](docs/brand/MIGRATION.md).
+
+---
+
 <div align="center">
   <a href="https://github.com/brokermr810/QuantDinger">
     <img src="docs/screenshots/logo.jpg" alt="QuantDinger Logo" width="220" height="220">
