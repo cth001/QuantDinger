@@ -29,3 +29,24 @@ def test_operator_brand_overrides_are_preserved(monkeypatch):
     monkeypatch.setenv("BRAND_LOGO_LIGHT_URL", "/custom.svg")
     assert build_brand_config()["app_name"] == "Custom Brand"
     assert build_brand_config()["logos"]["light"] == "/custom.svg"
+
+
+def test_admin_brand_defaults_share_public_source_without_auth_mutation():
+    from app.services.settings.branding import BRAND_DEFAULTS
+    from app.services.settings.schema import CONFIG_SCHEMA
+    from app.services.settings.schema.product import SCHEMA as PRODUCT_SCHEMA
+
+    for group_name in ("brand", "contact", "social"):
+        original_items = PRODUCT_SCHEMA[group_name]["items"]
+        effective_items = CONFIG_SCHEMA[group_name]["items"]
+        assert [item["key"] for item in original_items] == [
+            item["key"] for item in effective_items
+        ]
+        for item in effective_items:
+            field = item["key"].removeprefix("BRAND_").lower()
+            if field in BRAND_DEFAULTS:
+                assert item["default"] == BRAND_DEFAULTS[field]
+
+    # Unrelated groups are not rewritten, including authentication.
+    for group_name in ("auth", "features", "legal"):
+        assert CONFIG_SCHEMA[group_name] is PRODUCT_SCHEMA[group_name]
