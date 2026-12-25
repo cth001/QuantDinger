@@ -13,10 +13,14 @@ Live ownership:
 
 from __future__ import annotations
 
-import time
-from typing import Any, Dict, List, Optional, Set, Tuple, TYPE_CHECKING
+import json
+import math
+import re
+from typing import Any, Dict, List, Mapping, Optional, Set, Tuple, TYPE_CHECKING
 
 from app.utils.db import get_db_connection
+from app.utils.numeric_precision import to_decimal
+from app.utils.pnl import calc_unrealized_pnl
 
 if TYPE_CHECKING:
     from app.services.live_trading.leg_context import LegContext
@@ -29,10 +33,24 @@ def normalize_strategy_symbol(symbol: str) -> str:
     Mixed formats (BTCUSDT vs BTC/USDT) previously broke position lookup, so closes
     had no local entry_price and profit stayed NULL.
     """
-    s = str(symbol or "").strip().upper().replace("-", "")
+    s = str(symbol or "").strip().upper()
+    # Equity ledger keys must retain share classes and unify HK broker aliases.
+    if re.fullmatch(r"(?:HKSTOCK:)?(?:HK\.?)?\d{1,5}(?:\.HK)?", s):
+        from app.services.openapi_brokers.symbols import equity_symbol
+        return equity_symbol(s, "HKStock")
+    if s.startswith(("USSTOCK:", "FUTURES:")):
+        return s
+    if re.fullmatch(r"[A-Z]{1,5}[-./][A-Z]{1,2}", s):
+        return s
+    s = s.replace("-", "")
     if not s:
         return ""
     if "/" in s:
+        slash_at = s.find("/")
+        settlement_at = s.find(":", slash_at + 1)
+        venue_at = s.find("@", slash_at + 1)
+        if settlement_at >= 0 and (venue_at < 0 or settlement_at < venue_at):
+            return s[:settlement_at]
         return s
     for quote in ("USDT", "USDC", "USD", "BUSD", "EUR"):
         if s.endswith(quote) and len(s) > len(quote):
@@ -46,12 +64,19 @@ def _position_symbol_candidates(symbol: str) -> List[str]:
     if not raw:
         return []
     norm = normalize_strategy_symbol(raw)
-    compact = norm.replace("/", "")
-    raw_compact = raw.upper().replace("/", "").replace("-", "")
+    is_share_class = bool(re.fullmatch(r"[A-Z]{1,5}[-./][A-Z]{1,2}", norm))
+    compact = norm if is_share_class else norm.replace("/", "")
+    raw_compact = raw.upper() if is_share_class else raw.upper().replace("/", "").replace("-", "")
     out: List[str] = []
     for x in (raw, raw.upper(), norm, compact, raw_compact):
         if x and x not in out:
             out.append(x)
+    if re.fullmatch(r"\d{5}\.HK", norm):
+        digits = norm[:-3]
+        for alias in (digits, str(int(digits)), f"{int(digits)}.HK", f"HK.{digits}", f"HK{digits}",
+                      f"HKStock:{digits}", f"HKSTOCK:{digits}"):
+            if alias not in out:
+                out.append(alias)
     return out
 
 
@@ -62,8 +87,80 @@ def fetch_position_size_for_side(strategy_id: int, symbol: str, side: str) -> fl
         return 0.0
     try:
         return max(0.0, float(row.get("size") or 0.0))
-    except Exception:
+    except (TypeError, ValueError):
         return 0.0
+
+
+def fetch_allocated_position_size(
+    *,
+    strategy_id: int,
+    credential_id: int,
+    market_type: str,
+    symbol: str,
+    side: str,
+) -> float:
+    """Return the aggregate L3 allocation for one account instrument leg."""
+    sid = int(strategy_id or 0)
+    cred = int(credential_id or 0)
+    side_l = str(side or "").strip().lower()
+    mt = str(market_type or "swap").strip().lower()
+    if mt in ("futures", "future", "perp", "perpetual"):
+        mt = "swap"
+    if side_l not in ("long", "short"):
+        return 0.0
+
+    clauses = ["p.side = %s", "p.market_type = %s", "p.size > 0"]
+    params: List[Any] = [side_l, mt]
+    if cred > 0 and sid > 0:
+        clauses.append(
+            "(p.strategy_id = %s OR p.credential_id = %s "
+            "OR (COALESCE(p.credential_id, 0) = 0 "
+            "AND COALESCE(NULLIF(s.exchange_config::jsonb->>'credential_id', ''), "
+            "s.exchange_config::jsonb->>'credentials_id') = %s))"
+        )
+        params.extend([sid, cred, str(cred)])
+    elif cred > 0:
+        clauses.append(
+            "(p.credential_id = %s OR (COALESCE(p.credential_id, 0) = 0 "
+            "AND COALESCE(NULLIF(s.exchange_config::jsonb->>'credential_id', ''), "
+            "s.exchange_config::jsonb->>'credentials_id') = %s))"
+        )
+        params.extend([cred, str(cred)])
+    elif sid > 0:
+        clauses.append("p.strategy_id = %s")
+        params.append(sid)
+    else:
+        return 0.0
+
+    with get_db_connection() as db:
+        cur = db.cursor()
+        cur.execute(
+            f"""
+            SELECT p.strategy_id, p.symbol, p.symbol_canonical, p.size
+            FROM qd_strategy_positions p
+            JOIN qd_strategies_trading s ON s.id = p.strategy_id
+            WHERE {' AND '.join(clauses)}
+              AND s.execution_mode = 'live'
+            """,
+            params,
+        )
+        rows = cur.fetchall() or []
+        cur.close()
+
+    wanted = normalize_strategy_symbol(symbol)
+    total = 0.0
+    for raw in rows:
+        row = dict(raw)
+        row_symbol = normalize_strategy_symbol(
+            str(row.get("symbol_canonical") or row.get("symbol") or "")
+        )
+        if row_symbol != wanted:
+            continue
+        try:
+            total += max(0.0, float(row.get("size") or 0.0))
+        except Exception:
+            continue
+    return total
 
 
 def strategy_has_trades_for_symbol(strategy_id: int, symbol: str) -> bool:
@@ -105,7 +202,11 @@ def _fetch_position_fuzzy(strategy_id: int, symbol: str, side: str) -> Tuple[Dic
     return {}, canon
 
 
-def strategy_allowed_symbols(strategy_config: Dict[str, Any]) -> Set[str]:
+def strategy_allowed_symbols(
+    strategy_config: Dict[str, Any],
+    *,
+    strategy_id: int = 0,
+) -> Set[str]:
     """
     Symbols a strategy is allowed to own in ``qd_strategy_positions``.
 
@@ -118,20 +219,54 @@ def strategy_allowed_symbols(strategy_config: Dict[str, Any]) -> Set[str]:
     if not isinstance(trading_config, dict):
         trading_config = {}
 
+    dynamic_universe = False
     for raw in (strategy_config.get("symbol"), trading_config.get("symbol")):
-        norm = normalize_strategy_symbol(str(raw or "").strip())
+        text = str(raw or "").strip()
+        if text.lower().startswith(("basket:", "universe:")):
+            dynamic_universe = True
+            continue
+        norm = normalize_strategy_symbol(text)
         if norm:
             allowed.add(norm.upper())
 
-    for sym in trading_config.get("symbol_list") or []:
-        if not sym or not isinstance(sym, str):
-            continue
-        bare = sym.strip()
-        if ":" in bare:
-            bare = bare.split(":", 1)[-1]
-        norm = normalize_strategy_symbol(bare)
-        if norm:
-            allowed.add(norm.upper())
+    manifest = trading_config.get("strategy_manifest") or trading_config.get("strategyManifest") or {}
+    if isinstance(manifest, dict):
+        universe = manifest.get("universe") or {}
+        if isinstance(universe, dict) and str(universe.get("reference") or "").strip():
+            dynamic_universe = True
+        instruments = universe.get("instruments") or [] if isinstance(universe, dict) else []
+        for instrument in instruments:
+            if not isinstance(instrument, dict):
+                continue
+            norm = normalize_strategy_symbol(str(instrument.get("symbol") or "").strip())
+            if norm:
+                allowed.add(norm.upper())
+
+    # A reference-backed portfolio owns the concrete symbols created by its own
+    # fills. They are not persisted in the static manifest, so include only this
+    # strategy's ledger symbols when reconciling its exchange snapshot.
+    sid = int(strategy_id or strategy_config.get("strategy_id") or strategy_config.get("id") or 0)
+    if dynamic_universe and sid > 0:
+        try:
+            with get_db_connection() as db:
+                cur = db.cursor()
+                cur.execute(
+                    """
+                    SELECT symbol FROM qd_strategy_positions WHERE strategy_id = %s
+                    UNION
+                    SELECT symbol FROM qd_strategy_trades WHERE strategy_id = %s
+                    """,
+                    (sid, sid),
+                )
+                rows = cur.fetchall() or []
+                cur.close()
+            for row in rows:
+                norm = normalize_strategy_symbol(str(row.get("symbol") or "").strip())
+                if norm:
+                    allowed.add(norm.upper())
+        except Exception:
+            pass
+
     return allowed
 
 
@@ -220,9 +355,15 @@ def rebuild_positions_from_trades(strategy_id: int) -> bool:
             return False
         cur.execute(
             """
-            SELECT type, symbol, amount, price, market_type, credential_id, inst_id, fill_source
-            FROM qd_strategy_trades
+            SELECT type, symbol, amount, price, market_type, credential_id, inst_id, fill_source,
+                   strategy_run_id
+            FROM qd_strategy_trades t
             WHERE strategy_id = %s
+              AND NOT EXISTS (
+                  SELECT 1 FROM qd_external_position_adjustments a
+                  WHERE a.strategy_id = t.strategy_id AND a.symbol = UPPER(COALESCE(NULLIF(t.symbol_canonical, ''), t.symbol))
+                    AND a.side = split_part(t.type, '_', 2) AND a.through_trade_id >= t.id
+              )
             ORDER BY id ASC
             """,
             (sid,),
@@ -250,6 +391,7 @@ def rebuild_positions_from_trades(strategy_id: int) -> bool:
             filled=float(row.get("amount") or 0.0),
             avg_price=float(row.get("price") or 0.0),
             leg=leg,
+            strategy_run_id=int(row.get("strategy_run_id") or 0),
         )
     return True
 
@@ -312,12 +454,31 @@ def ensure_position_ledger_schema() -> None:
         "ALTER TABLE qd_strategy_trades ADD COLUMN IF NOT EXISTS symbol_canonical VARCHAR(50) DEFAULT ''",
         "ALTER TABLE qd_strategy_trades ADD COLUMN IF NOT EXISTS fill_source VARCHAR(32) DEFAULT ''",
         "ALTER TABLE qd_strategy_trades ADD COLUMN IF NOT EXISTS pending_order_id INTEGER DEFAULT 0",
+        "ALTER TABLE qd_strategy_trades ADD COLUMN IF NOT EXISTS grid_order_id INTEGER DEFAULT 0",
+        "ALTER TABLE qd_strategy_trades ADD COLUMN IF NOT EXISTS strategy_run_id INTEGER DEFAULT 0",
+        "ALTER TABLE qd_strategy_trades ADD COLUMN IF NOT EXISTS order_intent_id INTEGER DEFAULT 0",
+        "ALTER TABLE qd_strategy_trades ADD COLUMN IF NOT EXISTS commission_quote DECIMAL(24,8)",
+        "ALTER TABLE qd_strategy_trades ADD COLUMN IF NOT EXISTS execution_event_id BIGINT DEFAULT 0",
+        "ALTER TABLE qd_strategy_trades ADD COLUMN IF NOT EXISTS exchange_fill_id VARCHAR(160) DEFAULT ''",
+        "ALTER TABLE qd_strategy_trades ADD COLUMN IF NOT EXISTS fee_status VARCHAR(24) DEFAULT 'pending'",
+        "ALTER TABLE qd_strategy_trades ADD COLUMN IF NOT EXISTS fee_source VARCHAR(24) DEFAULT ''",
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_strategy_trades_execution_event ON qd_strategy_trades(execution_event_id) WHERE execution_event_id > 0",
         "ALTER TABLE qd_strategy_positions ADD COLUMN IF NOT EXISTS market_type VARCHAR(20) DEFAULT 'swap'",
         "ALTER TABLE qd_strategy_positions ADD COLUMN IF NOT EXISTS credential_id INTEGER DEFAULT 0",
         "ALTER TABLE qd_strategy_positions ADD COLUMN IF NOT EXISTS inst_id VARCHAR(80) DEFAULT ''",
         "ALTER TABLE qd_strategy_positions ADD COLUMN IF NOT EXISTS symbol_canonical VARCHAR(50) DEFAULT ''",
+        "ALTER TABLE qd_strategy_positions ADD COLUMN IF NOT EXISTS strategy_run_id INTEGER DEFAULT 0",
+        "ALTER TABLE qd_strategy_positions ADD COLUMN IF NOT EXISTS position_state VARCHAR(24) NOT NULL DEFAULT 'open'",
+        "ALTER TABLE qd_strategy_positions ADD COLUMN IF NOT EXISTS tradable_size DECIMAL(24, 8) NOT NULL DEFAULT 0",
+        "ALTER TABLE qd_strategy_positions ADD COLUMN IF NOT EXISTS residual_reason VARCHAR(64) NOT NULL DEFAULT ''",
+        "ALTER TABLE qd_strategy_positions ADD COLUMN IF NOT EXISTS residual_evidence_json JSONB NOT NULL DEFAULT '{}'::jsonb",
+        "ALTER TABLE qd_strategy_positions ADD COLUMN IF NOT EXISTS residual_classified_at TIMESTAMP",
+        "CREATE INDEX IF NOT EXISTS idx_strategy_positions_state ON qd_strategy_positions(strategy_id, position_state) WHERE size > 0",
         "ALTER TABLE pending_orders ADD COLUMN IF NOT EXISTS credential_id INTEGER DEFAULT 0",
         "ALTER TABLE pending_orders ADD COLUMN IF NOT EXISTS inst_id VARCHAR(80) DEFAULT ''",
+        "ALTER TABLE pending_orders ADD COLUMN IF NOT EXISTS strategy_run_id INTEGER DEFAULT 0",
+        "ALTER TABLE pending_orders ADD COLUMN IF NOT EXISTS order_intent_id INTEGER DEFAULT 0",
+        "ALTER TABLE pending_orders ADD COLUMN IF NOT EXISTS idempotency_key VARCHAR(180) DEFAULT ''",
         """
         CREATE TABLE IF NOT EXISTS qd_account_positions (
             id SERIAL PRIMARY KEY,
@@ -339,8 +500,35 @@ def ensure_position_ledger_schema() -> None:
         """,
         "CREATE INDEX IF NOT EXISTS idx_account_pos_user ON qd_account_positions(user_id)",
         "CREATE INDEX IF NOT EXISTS idx_account_pos_cred ON qd_account_positions(credential_id, market_type)",
+        """
+        CREATE TABLE IF NOT EXISTS qd_position_reservations (
+            id SERIAL PRIMARY KEY,
+            user_id INTEGER NOT NULL DEFAULT 1 REFERENCES qd_users(id) ON DELETE CASCADE,
+            credential_id INTEGER NOT NULL DEFAULT 0,
+            exchange_id VARCHAR(40) NOT NULL DEFAULT '',
+            market_type VARCHAR(20) NOT NULL DEFAULT 'swap',
+            inst_id VARCHAR(80) NOT NULL DEFAULT '',
+            symbol VARCHAR(50) NOT NULL DEFAULT '',
+            symbol_canonical VARCHAR(50) NOT NULL DEFAULT '',
+            side VARCHAR(10) NOT NULL DEFAULT '',
+            coexistence_mode VARCHAR(20) NOT NULL DEFAULT 'strict',
+            manual_reserved_qty DECIMAL(24, 8) NOT NULL DEFAULT 0,
+            observed_account_qty DECIMAL(24, 8) NOT NULL DEFAULT 0,
+            allocated_qty DECIMAL(24, 8) NOT NULL DEFAULT 0,
+            status VARCHAR(32) NOT NULL DEFAULT 'ok',
+            drift_reason VARCHAR(80) NOT NULL DEFAULT '',
+            last_log_at TIMESTAMP,
+            created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMP NOT NULL DEFAULT NOW(),
+            UNIQUE (user_id, credential_id, market_type, symbol_canonical, side)
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_position_reservation_leg ON qd_position_reservations(credential_id, market_type, symbol_canonical, side)",
+        "CREATE INDEX IF NOT EXISTS idx_position_reservation_blocked ON qd_position_reservations(user_id, status)",
         "CREATE INDEX IF NOT EXISTS idx_trades_strategy_symbol_canon ON qd_strategy_trades (strategy_id, market_type, symbol_canonical)",
+        "CREATE INDEX IF NOT EXISTS idx_strategy_trades_grid_order ON qd_strategy_trades (grid_order_id) WHERE grid_order_id > 0",
         "CREATE INDEX IF NOT EXISTS idx_positions_strategy_leg ON qd_strategy_positions (strategy_id, market_type, symbol_canonical, side)",
+        "CREATE INDEX IF NOT EXISTS idx_positions_strategy_run ON qd_strategy_positions (strategy_id, strategy_run_id)",
     )
     for sql in statements:
         try:
@@ -362,6 +550,7 @@ def record_trade(
     amount: float,
     commission: float = 0.0,
     commission_ccy: str = "",
+    commission_quote: Optional[float] = None,
     profit: Optional[float] = None,
     close_reason: str = "",
     user_id: int = None,
@@ -373,7 +562,17 @@ def record_trade(
     inst_id: str = "",
     fill_source: str = "",
     pending_order_id: int = 0,
-) -> None:
+    grid_order_id: int = 0,
+    strategy_run_id: int = 0,
+    order_intent_id: int = 0,
+    execution_event_id: int = 0,
+    exchange_fill_id: str = "",
+    fee_status: str = "pending",
+    fee_source: str = "",
+    fees_by_ccy: Optional[Dict[str, float]] = None,
+    exchange_order_id: str = "",
+    created_at: Optional[Any] = None,
+) -> int:
     value = float(amount or 0.0) * float(price or 0.0)
     if user_id is None:
         user_id = _get_user_id_from_strategy(strategy_id)
@@ -401,11 +600,15 @@ def record_trade(
             """
             INSERT INTO qd_strategy_trades
             (user_id, strategy_id, symbol, symbol_canonical, type, price, amount, value, commission,
-             commission_ccy, profit, close_reason,
+             commission_ccy, commission_quote, profit, close_reason,
              matched_entry_price, grid_matched_profit,
-             market_type, credential_id, inst_id, fill_source, pending_order_id, created_at)
+             market_type, credential_id, inst_id, fill_source, pending_order_id, grid_order_id,
+             strategy_run_id, order_intent_id, execution_event_id, exchange_fill_id,
+             fee_status, fee_source, commission_breakdown, exchange_order_id, created_at)
             VALUES
-            (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())
+            (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, COALESCE(%s, NOW()))
+            ON CONFLICT (execution_event_id) WHERE execution_event_id > 0 DO NOTHING
+            RETURNING id
             """,
             (
                 int(user_id),
@@ -418,6 +621,7 @@ def record_trade(
                 float(value),
                 float(commission or 0.0),
                 str(commission_ccy or ""),
+                float(commission_quote) if commission_quote is not None else None,
                 profit,
                 str(close_reason or "").strip(),
                 float(matched_entry_price) if matched_entry_price is not None else 0.0,
@@ -427,10 +631,22 @@ def record_trade(
                 iid,
                 fsrc,
                 poid,
+                int(grid_order_id or 0),
+                int(strategy_run_id or 0),
+                int(order_intent_id or 0),
+                int(execution_event_id or 0),
+                str(exchange_fill_id or ""),
+                str(fee_status or "pending"),
+                str(fee_source or ""),
+                json.dumps(fees_by_ccy or ({commission_ccy: commission} if commission_ccy and commission_ccy != 'MIXED' else {})),
+                str(exchange_order_id or ''),
+                created_at,
             ),
         )
+        row = cur.fetchone()
         db.commit()
         cur.close()
+    return int((row or {}).get("id") or 0)
 
 
 def _fetch_position(strategy_id: int, symbol: str, side: str) -> Dict[str, Any]:
@@ -488,6 +704,11 @@ def patch_position_markers(
     if not row or float(row.get("size") or 0.0) <= 0:
         return False
 
+    size = max(0.0, float(row.get("size") or 0.0))
+    entry_price = max(0.0, float(row.get("entry_price") or 0.0))
+    unrealized = calc_unrealized_pnl(side_l, entry_price, px, size)
+    notional = entry_price * size
+    pnl_percent = unrealized / notional * 100.0 if notional > 0 else 0.0
     hp = float(highest_price or 0.0)
     lp = float(lowest_price or 0.0)
     with get_db_connection() as db:
@@ -498,8 +719,11 @@ def patch_position_markers(
             SET current_price = %s,
                 highest_price = CASE WHEN %s > 0 THEN %s ELSE highest_price END,
                 lowest_price = CASE WHEN %s > 0 THEN %s ELSE lowest_price END,
+                unrealized_pnl = %s,
+                pnl_percent = %s,
                 updated_at = NOW()
             WHERE strategy_id = %s AND symbol = %s AND side = %s AND size > 0
+              AND size = %s AND entry_price = %s
             """,
             (
                 px,
@@ -507,12 +731,104 @@ def patch_position_markers(
                 hp,
                 lp,
                 lp,
+                unrealized,
+                pnl_percent,
                 int(strategy_id),
                 str(sym_key),
                 side_l,
+                row.get("size"),
+                row.get("entry_price"),
             ),
         )
         updated = int(getattr(cur, "rowcount", 0) or 0) > 0
+        db.commit()
+        cur.close()
+    return updated
+
+
+def mark_live_positions(
+    strategy_id: int,
+    prices: Mapping[str, Any],
+) -> int:
+    """Mark one strategy ledger from venue-scoped runtime prices."""
+    normalized_prices: Dict[str, float] = {}
+    ambiguous_symbols: Set[str] = set()
+    for instrument_key, raw_price in (prices or {}).items():
+        text = str(instrument_key or "").strip()
+        if ":" in text:
+            text = text.split(":", 1)[-1]
+        symbol_key = normalize_strategy_symbol(text.split("@", 1)[0])
+        try:
+            price = float(raw_price or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if not symbol_key or price <= 0:
+            continue
+        previous = normalized_prices.get(symbol_key)
+        if previous is not None and abs(previous - price) > max(1e-10, abs(previous) * 1e-10):
+            ambiguous_symbols.add(symbol_key)
+            continue
+        normalized_prices[symbol_key] = price
+    for symbol_key in ambiguous_symbols:
+        normalized_prices.pop(symbol_key, None)
+    if not normalized_prices:
+        return 0
+
+    updated = 0
+    with get_db_connection() as db:
+        cur = db.cursor()
+        cur.execute(
+            """
+            SELECT id, symbol_canonical, symbol, side, size, entry_price
+            FROM qd_strategy_positions
+            WHERE strategy_id = %s AND size > 0
+            FOR UPDATE
+            """,
+            (int(strategy_id),),
+        )
+        rows = cur.fetchall() or []
+        for raw in rows:
+            row = dict(raw)
+            symbol_key = normalize_strategy_symbol(
+                str(row.get("symbol_canonical") or row.get("symbol") or "")
+            )
+            current_price = normalized_prices.get(symbol_key)
+            if not current_price:
+                continue
+            size = max(0.0, float(row.get("size") or 0.0))
+            entry_price = max(0.0, float(row.get("entry_price") or 0.0))
+            if size <= 0 or entry_price <= 0:
+                continue
+            side = str(row.get("side") or "long").strip().lower()
+            unrealized = calc_unrealized_pnl(side, entry_price, current_price, size)
+            notional = entry_price * size
+            pnl_percent = unrealized / notional * 100.0 if notional > 0 else 0.0
+            cur.execute(
+                """
+                UPDATE qd_strategy_positions
+                SET current_price = %s,
+                    highest_price = GREATEST(COALESCE(highest_price, 0), %s),
+                    lowest_price = CASE
+                        WHEN COALESCE(lowest_price, 0) <= 0 THEN %s
+                        ELSE LEAST(lowest_price, %s)
+                    END,
+                    unrealized_pnl = %s,
+                    pnl_percent = %s,
+                    updated_at = NOW()
+                WHERE id = %s AND strategy_id = %s AND size > 0
+                """,
+                (
+                    current_price,
+                    current_price,
+                    current_price,
+                    current_price,
+                    unrealized,
+                    pnl_percent,
+                    int(row.get("id") or 0),
+                    int(strategy_id),
+                ),
+            )
+            updated += int(cur.rowcount or 0)
         db.commit()
         cur.close()
     return updated
@@ -533,6 +849,7 @@ def upsert_position(
     market_type: str = "",
     credential_id: int = 0,
     inst_id: str = "",
+    strategy_run_id: int = 0,
 ) -> None:
     if user_id is None:
         user_id = _get_user_id_from_strategy(strategy_id)
@@ -549,25 +866,37 @@ def upsert_position(
     if not mt:
         mt = "swap"
 
+    unrealized = calc_unrealized_pnl(side, entry_price, current_price, size)
+    notional = float(entry_price or 0.0) * float(size or 0.0)
+    pnl_percent = unrealized / notional * 100.0 if notional > 0 else 0.0
     with get_db_connection() as db:
         cur = db.cursor()
         cur.execute(
             """
             INSERT INTO qd_strategy_positions
             (user_id, strategy_id, symbol, symbol_canonical, side, size, entry_price, current_price,
-             highest_price, lowest_price, market_type, credential_id, inst_id, updated_at)
+             highest_price, lowest_price, market_type, credential_id, inst_id, strategy_run_id,
+             unrealized_pnl, pnl_percent, updated_at)
             VALUES
-            (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())
+            (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())
             ON CONFLICT(strategy_id, symbol, side) DO UPDATE SET
                 symbol_canonical = excluded.symbol_canonical,
                 size = excluded.size,
                 entry_price = excluded.entry_price,
                 current_price = excluded.current_price,
+                unrealized_pnl = excluded.unrealized_pnl,
+                pnl_percent = excluded.pnl_percent,
                 highest_price = CASE WHEN excluded.highest_price > 0 THEN excluded.highest_price ELSE qd_strategy_positions.highest_price END,
                 lowest_price = CASE WHEN excluded.lowest_price > 0 THEN excluded.lowest_price ELSE qd_strategy_positions.lowest_price END,
                 market_type = excluded.market_type,
                 credential_id = CASE WHEN excluded.credential_id > 0 THEN excluded.credential_id ELSE qd_strategy_positions.credential_id END,
                 inst_id = CASE WHEN excluded.inst_id <> '' THEN excluded.inst_id ELSE qd_strategy_positions.inst_id END,
+                strategy_run_id = CASE WHEN excluded.strategy_run_id > 0 THEN excluded.strategy_run_id ELSE qd_strategy_positions.strategy_run_id END,
+                position_state = 'open',
+                tradable_size = 0,
+                residual_reason = '',
+                residual_evidence_json = '{}'::jsonb,
+                residual_classified_at = NULL,
                 updated_at = NOW()
             """,
             (
@@ -584,6 +913,9 @@ def upsert_position(
                 mt,
                 cred,
                 iid,
+                int(strategy_run_id or 0),
+                unrealized,
+                pnl_percent,
             ),
         )
         db.commit()
@@ -599,6 +931,7 @@ def apply_fill_to_local_position(
     filled: float,
     avg_price: float,
     leg: Optional["LegContext"] = None,
+    strategy_run_id: int = 0,
 ) -> Tuple[Optional[float], Optional[Dict[str, Any]], Optional[float]]:
     """
     Apply a fill to the local position snapshot.
@@ -639,9 +972,9 @@ def apply_fill_to_local_position(
     matched_entry: Optional[float] = None
 
     if is_open:
-        new_size = cur_size + filled_qty
+        new_size = float(to_decimal(current.get("size") or 0) + to_decimal(filled))
         if new_size <= 0:
-            return None, None
+            return None, None, None
         # Weighted average entry.
         if cur_size > 0 and cur_entry > 0:
             new_entry = (cur_size * cur_entry + filled_qty * px) / new_size
@@ -659,6 +992,7 @@ def apply_fill_to_local_position(
             highest_price=new_high,
             lowest_price=new_low,
             leg=leg,
+            strategy_run_id=int(strategy_run_id or 0),
         )
         return None, _fetch_position(sid, sym_key, side), None
 
@@ -672,8 +1006,10 @@ def apply_fill_to_local_position(
                 profit = (cur_entry - px) * close_qty
             matched_entry = cur_entry
 
-        new_size = cur_size - filled_qty
-        if new_size <= 0:
+        new_size = float(to_decimal(current.get("size") or 0) - to_decimal(filled))
+        # Only absorb binary rounding noise relative to this fill, not real small holdings.
+        rounding_noise = 2 * max(math.ulp(cur_size), math.ulp(filled_qty))
+        if new_size <= rounding_noise:
             _delete_position(sid, sym_key, side)
             return profit, None, matched_entry
         # Keep entry price for remaining position.
@@ -689,9 +1025,8 @@ def apply_fill_to_local_position(
             highest_price=new_high,
             lowest_price=new_low,
             leg=leg,
+            strategy_run_id=int(strategy_run_id or 0),
         )
         return profit, _fetch_position(sid, sym_key, side), matched_entry
 
     return None, None, None
-
-

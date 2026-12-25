@@ -1,4 +1,4 @@
-﻿"""
+"""
 List all non-zero spot wallet coins for account snapshot UI.
 
 Spot holdings are wallet balances, not derivative ``/positions`` rows.
@@ -15,9 +15,12 @@ from app.utils.logger import get_logger
 logger = get_logger(__name__)
 
 
+WALLET_DISPLAY_EPSILON = 1e-10
+
+
 def _spot_position_row(ccy: str, qty: float, *, entry_price: float = 0.0) -> Dict[str, Any]:
     ccy_u = str(ccy or "").strip().upper()
-    if not ccy_u or qty <= 1e-10:
+    if not ccy_u or qty <= WALLET_DISPLAY_EPSILON:
         return {}
     if ccy_u == "USDT":
         symbol, inst_id = "USDT", "USDT"
@@ -87,8 +90,9 @@ def _from_bitget_assets(raw: Dict[str, Any]) -> List[Dict[str, Any]]:
             continue
         avail = _pick_free_from_row(row, "available", "avail", "free")
         frozen = _pick_free_from_row(row, "frozen", "lock")
+        locked = _pick_free_from_row(row, "locked")
         total = _pick_free_from_row(row, "total", "balance")
-        qty = total if total > 0 else avail + frozen
+        qty = total if total > 0 else avail + frozen + locked
         entry = _pick_cost_from_row(row, "averageOpenPrice", "avgOpenPrice", "avgCost", "openAvgPx")
         _append_row(rows, ccy, qty, entry_price=entry)
     return rows
@@ -100,7 +104,7 @@ def _from_bybit_spot_holdings(raw: Dict[str, Any]) -> List[Dict[str, Any]]:
     for item in lst if isinstance(lst, list) else []:
         if not isinstance(item, dict):
             continue
-        sym = str(item.get("symbol") or "")
+        sym = normalize_strategy_symbol(str(item.get("symbol") or ""))
         ccy = sym.split("/")[0].split(":")[0].strip().upper() if sym else ""
         if not ccy:
             continue
@@ -140,26 +144,6 @@ def _from_htx_spot_balance(raw: Dict[str, Any]) -> List[Dict[str, Any]]:
     return rows
 
 
-def _from_kraken_balance(raw: Dict[str, Any]) -> List[Dict[str, Any]]:
-    rows: List[Dict[str, Any]] = []
-    result = raw.get("result") if isinstance(raw, dict) else None
-    if not isinstance(result, dict):
-        return rows
-    for key, val in result.items():
-        try:
-            qty = float(val or 0.0)
-        except (TypeError, ValueError):
-            continue
-        if qty <= 1e-10:
-            continue
-        ccy = str(key or "").strip().upper().lstrip("X").lstrip("Z")
-        if not ccy:
-            continue
-        _append_row(rows, ccy, qty)
-    return rows
-
-
-
 def list_spot_wallet_positions(client: Any) -> List[Dict[str, Any]]:
     """
     Best-effort: all non-zero spot wallet coins for account snapshot / UI.
@@ -168,60 +152,23 @@ def list_spot_wallet_positions(client: Any) -> List[Dict[str, Any]]:
     if client is None:
         return []
 
-    try:
-        from app.services.live_trading.okx import OkxClient
+    from app.services.live_trading.binance_spot import BinanceSpotClient
+    from app.services.live_trading.bitget_spot import BitgetSpotClient
+    from app.services.live_trading.bybit import BybitClient
+    from app.services.live_trading.gate import GateSpotClient
+    from app.services.live_trading.htx import HtxClient
+    from app.services.live_trading.okx import OkxClient
 
-        if isinstance(client, OkxClient):
-            return _from_okx_balance(client.get_balance() or {})
-    except Exception as e:
-        logger.debug("spot wallet okx: %s", e)
-
-    try:
-        from app.services.live_trading.binance_spot import BinanceSpotClient
-
-        if isinstance(client, BinanceSpotClient):
-            return _from_binance_spot_account(client.get_account() or {})
-    except Exception as e:
-        logger.debug("spot wallet binance: %s", e)
-
-    try:
-        from app.services.live_trading.bitget_spot import BitgetSpotClient
-
-        if isinstance(client, BitgetSpotClient):
-            return _from_bitget_assets(client.get_assets() or {})
-    except Exception as e:
-        logger.debug("spot wallet bitget: %s", e)
-
-    try:
-        from app.services.live_trading.bybit import BybitClient
-
-        if isinstance(client, BybitClient):
-            return _from_bybit_spot_holdings(client.get_spot_holdings() or {})
-    except Exception as e:
-        logger.debug("spot wallet bybit: %s", e)
-
-    try:
-        from app.services.live_trading.gate import GateSpotClient
-
-        if isinstance(client, GateSpotClient):
-            return _from_gate_spot_accounts(client.get_accounts() or [])
-    except Exception as e:
-        logger.debug("spot wallet gate: %s", e)
-
-    try:
-        from app.services.live_trading.htx import HtxClient
-
-        if isinstance(client, HtxClient) and str(getattr(client, "market_type", "") or "").strip().lower() == "spot":
-            return _from_htx_spot_balance(client.get_balance() or {})
-    except Exception as e:
-        logger.debug("spot wallet htx: %s", e)
-
-    try:
-        from app.services.live_trading.kraken import KrakenClient
-
-        if isinstance(client, KrakenClient):
-            return _from_kraken_balance(client.get_balance() or {})
-    except Exception as e:
-        logger.debug("spot wallet kraken: %s", e)
-
+    if isinstance(client, OkxClient):
+        return _from_okx_balance(client.get_balance() or {})
+    if isinstance(client, BinanceSpotClient):
+        return _from_binance_spot_account(client.get_account() or {})
+    if isinstance(client, BitgetSpotClient):
+        return _from_bitget_assets(client.get_assets() or {})
+    if isinstance(client, BybitClient):
+        return _from_bybit_spot_holdings(client.get_spot_holdings() or {})
+    if isinstance(client, GateSpotClient):
+        return _from_gate_spot_accounts(client.get_accounts() or [])
+    if isinstance(client, HtxClient) and str(getattr(client, "market_type", "") or "").strip().lower() == "spot":
+        return _from_htx_spot_balance(client.get_balance() or {})
     return []

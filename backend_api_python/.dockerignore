@@ -7,6 +7,7 @@ __pycache__/
 env/
 venv/
 .venv/
+.test_deps/
 ENV/
 
 # IDE
@@ -19,15 +20,16 @@ ENV/
 logs/
 *.log
 
-# Database (在 docker-compose 中挂载)
+# Database (mounted by docker-compose)
 *.db
 
 # Environment
 .env
-.env.local
+.env.*
+!.env.example
 
-# Data (在 docker-compose 中挂载)
-data/memory/*.db
+# Data (mounted by docker-compose)
+/data/
 
 # Git
 .git/
@@ -35,10 +37,23 @@ data/memory/*.db
 
 # Tests
 tests/
+.pytest_cache/
 pytest_cache/
+.pytest_tmp*/
+.pytest-tmp*/
 .coverage
+.coverage.*
+htmlcov/
+coverage*.xml
 
 # Documentation
 *.md
 !README.md
 
+# Local investigation and acceptance output
+/docs/
+/reports/
+/audits/
+/design-qa*
+/screenshots/
+/test-results/

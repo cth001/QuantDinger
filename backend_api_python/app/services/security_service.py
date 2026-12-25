@@ -3,9 +3,11 @@ Security Service - Handles Turnstile verification, rate limiting, and brute-forc
 """
 import os
 import json
+import hashlib
 import requests
-from datetime import datetime, timedelta
-from typing import Tuple, Optional, Dict, Any
+from typing import Tuple, Dict, Any
+from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
+from app.config.settings import Config
 from app.utils.db import get_db_connection
 from app.utils.logger import get_logger
 
@@ -14,6 +16,28 @@ logger = get_logger(__name__)
 # Singleton instance
 _security_service = None
 
+_TURNSTILE_PLACEHOLDER_VALUES = {
+    '',
+    '0',
+    'false',
+    'none',
+    'null',
+    'test',
+    'dummy',
+    'placeholder',
+    'changeme',
+    'change-me',
+    'quantdinger',
+    'your-turnstile-site-key',
+    'your-turnstile-secret-key',
+}
+
+
+def _is_placeholder_turnstile_value(value: str) -> bool:
+    """Return True for local/demo placeholders that should not enable Turnstile."""
+    normalized = (value or '').strip().lower()
+    return normalized in _TURNSTILE_PLACEHOLDER_VALUES
+
 
 def get_security_service():
     """Get singleton SecurityService instance"""
@@ -21,6 +45,10 @@ def get_security_service():
     if _security_service is None:
         _security_service = SecurityService()
     return _security_service
+
+
+class VerificationCodeRateLimitError(Exception):
+    """The atomic verification-code reservation exceeded its quota."""
 
 
 class SecurityService:
@@ -32,9 +60,18 @@ class SecurityService:
     def _load_config(self):
         """Load security configuration from environment variables"""
         # Turnstile config
-        self.turnstile_site_key = os.getenv('TURNSTILE_SITE_KEY', '')
-        self.turnstile_secret_key = os.getenv('TURNSTILE_SECRET_KEY', '')
-        self.turnstile_enabled = bool(self.turnstile_site_key and self.turnstile_secret_key)
+        self.turnstile_site_key = (os.getenv('TURNSTILE_SITE_KEY', '') or '').strip()
+        self.turnstile_secret_key = (os.getenv('TURNSTILE_SECRET_KEY', '') or '').strip()
+        self.turnstile_enabled = bool(
+            self.turnstile_site_key
+            and self.turnstile_secret_key
+            and not _is_placeholder_turnstile_value(self.turnstile_site_key)
+            and not _is_placeholder_turnstile_value(self.turnstile_secret_key)
+        )
+        if (self.turnstile_site_key or self.turnstile_secret_key) and not self.turnstile_enabled:
+            logger.warning(
+                "Turnstile is disabled because its site key or secret key is empty/a placeholder."
+            )
         
         # IP rate limit config
         self.ip_max_attempts = int(os.getenv('SECURITY_IP_MAX_ATTEMPTS', '10'))
@@ -49,6 +86,11 @@ class SecurityService:
         # Verification code rate limit
         self.code_rate_limit_seconds = int(os.getenv('VERIFICATION_CODE_RATE_LIMIT', '60'))
         self.code_ip_hourly_limit = int(os.getenv('VERIFICATION_CODE_IP_HOURLY_LIMIT', '10'))
+        self.turnstile_clearance_ttl_seconds = int(os.getenv('TURNSTILE_CLEARANCE_TTL_SECONDS', '600'))
+        self._turnstile_clearance_serializer = URLSafeTimedSerializer(
+            Config.SECRET_KEY,
+            salt='turnstile-clearance-v1',
+        )
     
     def get_security_config(self) -> Dict[str, Any]:
         """Get public security config for frontend"""
@@ -58,6 +100,8 @@ class SecurityService:
             'turnstile_enabled': self.turnstile_enabled,
             'turnstile_site_key': self.turnstile_site_key,
             'registration_enabled': os.getenv('ENABLE_REGISTRATION', 'true').lower() == 'true',
+            'mfa_enabled': os.getenv('MFA_ENABLED', 'false').lower() == 'true',
+            'mfa_risk_login_only': os.getenv('MFA_RISK_LOGIN_ONLY', 'true').lower() == 'true',
             'oauth_google_enabled': bool(os.getenv('GOOGLE_CLIENT_ID', '')),
             'oauth_github_enabled': bool(os.getenv('GITHUB_CLIENT_ID', '')),
             # Mobile in-app version check (semver-ish string, e.g. 1.0.1)
@@ -107,6 +151,53 @@ class SecurityService:
             # On API error, we might want to allow (fail-open) or deny (fail-closed)
             # For security, we'll deny
             return False, 'Turnstile service unavailable'
+
+    def _turnstile_ip_hash(self, ip_address: str = None) -> str:
+        ip = str(ip_address or '').strip()
+        return hashlib.sha256(ip.encode('utf-8')).hexdigest()
+
+    def issue_turnstile_clearance(self, ip_address: str = None) -> str:
+        """Issue a short-lived local clearance after a valid Turnstile challenge."""
+        payload = {
+            'ip': self._turnstile_ip_hash(ip_address),
+            'purpose': 'auth',
+        }
+        return self._turnstile_clearance_serializer.dumps(payload)
+
+    def verify_turnstile_clearance(self, clearance: str, ip_address: str = None) -> Tuple[bool, str]:
+        """Verify the short-lived local clearance token."""
+        if not self.turnstile_enabled:
+            return True, 'turnstile_disabled'
+        if not clearance:
+            return False, 'missing_clearance'
+        try:
+            payload = self._turnstile_clearance_serializer.loads(
+                clearance,
+                max_age=max(1, self.turnstile_clearance_ttl_seconds),
+            )
+        except SignatureExpired:
+            return False, 'turnstile_clearance_expired'
+        except BadSignature:
+            return False, 'turnstile_clearance_invalid'
+        if not isinstance(payload, dict) or payload.get('purpose') != 'auth':
+            return False, 'turnstile_clearance_invalid'
+        if payload.get('ip') != self._turnstile_ip_hash(ip_address):
+            return False, 'turnstile_clearance_invalid'
+        return True, 'verified'
+
+    def verify_turnstile_or_clearance(
+        self,
+        token: str = '',
+        clearance: str = '',
+        ip_address: str = None,
+    ) -> Tuple[bool, str]:
+        """Accept either a fresh Turnstile token or a local short-lived clearance."""
+        if not self.turnstile_enabled:
+            return True, 'turnstile_disabled'
+        clearance_ok, clearance_msg = self.verify_turnstile_clearance(clearance, ip_address)
+        if clearance_ok:
+            return True, clearance_msg
+        return self.verify_turnstile(token, ip_address)
     
     # =========================================================================
     # Rate Limiting & Brute-Force Protection
@@ -163,33 +254,62 @@ class SecurityService:
             with get_db_connection() as db:
                 cur = db.cursor()
                 
-                # Count failed attempts in the time window
-                window_start = datetime.now() - timedelta(minutes=window_minutes)
+                # Use the database clock for timestamps written by the database.
                 cur.execute(
                     """
-                    SELECT COUNT(*) as count, MAX(attempt_time) as last_attempt
-                    FROM qd_login_attempts
-                    WHERE identifier = ? AND identifier_type = ? 
-                    AND success = FALSE AND attempt_time > ?
+                    WITH recent_failures AS (
+                        SELECT attempt_time
+                        FROM qd_login_attempts
+                        WHERE identifier = ?
+                          AND identifier_type = ?
+                          AND success = FALSE
+                          AND attempt_time > NOW() - make_interval(mins => ?)
+                    ),
+                    threshold_events AS (
+                        SELECT current_attempt.attempt_time AS block_started_at
+                        FROM recent_failures current_attempt
+                        WHERE (
+                            SELECT COUNT(*)
+                            FROM recent_failures prior_attempt
+                            WHERE prior_attempt.attempt_time BETWEEN
+                                current_attempt.attempt_time - make_interval(mins => ?)
+                                AND current_attempt.attempt_time
+                        ) >= ?
+                    )
+                    SELECT
+                        GREATEST(
+                            0,
+                            COALESCE(
+                                EXTRACT(EPOCH FROM (
+                                    MAX(block_started_at)
+                                    + make_interval(mins => ?)
+                                    - NOW()
+                                )),
+                                0
+                            )
+                        )::INTEGER AS remaining_seconds
+                    FROM threshold_events
                     """,
-                    (identifier, identifier_type, window_start)
+                    (
+                        identifier,
+                        identifier_type,
+                        window_minutes + block_minutes,
+                        window_minutes,
+                        max_attempts,
+                        block_minutes,
+                    )
                 )
                 row = cur.fetchone()
+                db.rollback()
                 cur.close()
                 
                 if not row:
                     return False, 0
                 
-                failed_count = row['count'] or 0
-                last_attempt = row['last_attempt']
+                remaining = int(row.get('remaining_seconds') or 0)
                 
-                if failed_count >= max_attempts:
-                    # Check if still in block period
-                    if last_attempt:
-                        block_until = last_attempt + timedelta(minutes=block_minutes)
-                        if datetime.now() < block_until:
-                            remaining = int((block_until - datetime.now()).total_seconds())
-                            return True, remaining
+                if remaining > 0:
+                    return True, remaining
                 
                 return False, 0
                 
@@ -281,48 +401,111 @@ class SecurityService:
     # =========================================================================
     
     def can_send_verification_code(self, email: str, ip_address: str) -> Tuple[bool, str]:
-        """
-        Check if we can send a verification code to this email from this IP.
-        
-        Returns:
-            (allowed, message)
-        """
+        """Preflight only; code creation rechecks under transaction-level locks."""
         try:
             with get_db_connection() as db:
                 cur = db.cursor()
-                
-                # Check email rate limit (one code per minute per email)
-                rate_limit_time = datetime.now() - timedelta(seconds=self.code_rate_limit_seconds)
-                cur.execute(
-                    """
-                    SELECT COUNT(*) as count FROM qd_verification_codes
-                    WHERE email = ? AND created_at > ?
-                    """,
-                    (email, rate_limit_time)
-                )
-                row = cur.fetchone()
-                if row and row['count'] > 0:
-                    return False, f'Please wait {self.code_rate_limit_seconds} seconds before requesting another code'
-                
-                # Check IP hourly limit
-                hour_ago = datetime.now() - timedelta(hours=1)
-                cur.execute(
-                    """
-                    SELECT COUNT(*) as count FROM qd_verification_codes
-                    WHERE ip_address = ? AND created_at > ?
-                    """,
-                    (ip_address, hour_ago)
-                )
-                row = cur.fetchone()
-                if row and row['count'] >= self.code_ip_hourly_limit:
-                    return False, 'Too many verification code requests from this IP. Try again later.'
-                
+                result = self.check_verification_code_limits(cur, email, ip_address)
+                db.rollback()
                 cur.close()
-                return True, 'allowed'
-                
+                return result
         except Exception as e:
             logger.error(f"Failed to check verification code rate limit: {e}")
-            return True, 'allowed'  # Fail open on DB errors
+            return False, 'Verification code protection is temporarily unavailable. Try again later.'
+
+    def check_verification_code_limits(self, cur, email: str, ip_address: str) -> Tuple[bool, str]:
+        """Check persisted reservations using the caller's transaction."""
+        cur.execute(
+            """
+            SELECT COUNT(*) as count FROM qd_verification_codes
+            WHERE LOWER(email) = ?
+              AND created_at > NOW() - make_interval(secs => ?)
+            """,
+            (email.strip().lower(), self.code_rate_limit_seconds),
+        )
+        if cur.fetchone()['count'] > 0:
+            return False, f'Please wait {self.code_rate_limit_seconds} seconds before requesting another code'
+        cur.execute(
+            """
+            SELECT COUNT(*) as count FROM qd_verification_codes
+            WHERE ip_address = ?
+              AND created_at > NOW() - INTERVAL '1 hour'
+            """,
+            (str(ip_address or '').strip() or 'unknown',),
+        )
+        if cur.fetchone()['count'] >= self.code_ip_hourly_limit:
+            return False, 'Too many verification code requests from this IP. Try again later.'
+        return True, 'allowed'
+
+    def lock_verification_code_slot(self, cur, email: str, ip_address: str) -> None:
+        """Serialize email then IP across processes until code insertion commits."""
+        for namespace, key in ((2401, email.strip().lower()), (2402, ip_address)):
+            cur.execute("SELECT pg_advisory_xact_lock(?, hashtext(?))", (namespace, key))
+        allowed, message = self.check_verification_code_limits(cur, email, ip_address)
+        if not allowed:
+            raise VerificationCodeRateLimitError(message)
+
+    def reserve_registration_slot(
+        self,
+        ip_address: str,
+        user_agent: str = None,
+        email: str = None,
+    ) -> Tuple[bool, str]:
+        """Atomically reserve one account-creation slot for an IP address.
+
+        Verification-code throttling alone is insufficient because a client can
+        request codes through several egress addresses and submit every final
+        registration through one address.  The same hourly setting therefore
+        also caps completed account-creation attempts per registration IP.
+        """
+        ip = str(ip_address or '').strip()
+        if not ip:
+            return False, 'Unable to verify the registration source. Try again later.'
+
+        try:
+            with get_db_connection() as db:
+                cur = db.cursor()
+                lock_key = f'registration-rate:{ip}'
+                cur.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext(?))",
+                    (lock_key,),
+                )
+
+                cur.execute(
+                    """
+                    SELECT COUNT(*) as count FROM qd_security_logs
+                    WHERE action = 'registration_rate_slot'
+                      AND ip_address = ?
+                      AND created_at > NOW() - INTERVAL '1 hour'
+                    """,
+                    (ip,),
+                )
+                row = cur.fetchone()
+                registration_count = int((row or {}).get('count') or 0)
+                if registration_count >= self.code_ip_hourly_limit:
+                    db.rollback()
+                    cur.close()
+                    return False, 'Too many accounts created from this IP. Try again later.'
+
+                details = {
+                    'email_hash': hashlib.sha256(
+                        str(email or '').strip().lower().encode('utf-8')
+                    ).hexdigest()
+                }
+                cur.execute(
+                    """
+                    INSERT INTO qd_security_logs
+                    (user_id, action, ip_address, user_agent, details)
+                    VALUES (?, 'registration_rate_slot', ?, ?, ?)
+                    """,
+                    (None, ip, user_agent, json.dumps(details)),
+                )
+                db.commit()
+                cur.close()
+                return True, 'allowed'
+        except Exception as e:
+            logger.error(f"Failed to reserve registration rate-limit slot: {e}")
+            return False, 'Registration protection is temporarily unavailable. Try again later.'
     
     # =========================================================================
     # Password Strength Validation
@@ -367,23 +550,27 @@ class SecurityService:
             Number of records deleted
         """
         deleted = 0
-        cutoff = datetime.now() - timedelta(days=days)
-        
         try:
             with get_db_connection() as db:
                 cur = db.cursor()
                 
                 # Clean old login attempts
                 cur.execute(
-                    "DELETE FROM qd_login_attempts WHERE attempt_time < ?",
-                    (cutoff,)
+                    """
+                    DELETE FROM qd_login_attempts
+                    WHERE attempt_time < NOW() - make_interval(days => ?)
+                    """,
+                    (days,)
                 )
                 deleted += cur.rowcount or 0
                 
                 # Clean expired verification codes
                 cur.execute(
-                    "DELETE FROM qd_verification_codes WHERE expires_at < ?",
-                    (cutoff,)
+                    """
+                    DELETE FROM qd_verification_codes
+                    WHERE expires_at < NOW() - make_interval(days => ?)
+                    """,
+                    (days,)
                 )
                 deleted += cur.rowcount or 0
                 

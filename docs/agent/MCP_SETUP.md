@@ -1,194 +1,74 @@
-# MCP Setup — connect Cursor / Claude Code / Codex to QuantDinger
+# MCP Setup
 
-This is the detailed setup guide for wiring an MCP-capable AI client (Cursor,
-Claude Code, Codex desktop, OpenClaw, NanoBot, …) to a QuantDinger backend.
-The root [`README`](../../README.md) gives the 30-second pitch; everything
-below is the actual recipe.
+QuantDinger's MCP server wraps the Agent Gateway and keeps the REST API as the source of truth.
 
-The QuantDinger backend exposes an **Agent Gateway** at `/api/agent/v1`, and a
-small MCP server (published on PyPI as
-[`quantdinger-mcp`](https://pypi.org/project/quantdinger-mcp/)) wraps that
-gateway as Model Context Protocol tools. After one human-issued token, your AI
-client can read markets, manage strategies, run backtests, and (paper-only by
-default) place trades — without ever seeing your exchange keys or your admin
-JWT.
+## Install
 
-> **Two non-negotiable safety properties.** Every agent call is
-> **audit-logged**, and trading-class tokens are **paper-only by default**.
-> Live execution requires *both* `paper_only=false` on the token AND
-> `AGENT_LIVE_TRADING_ENABLED=true` on the server.
+MCP **0.9.0 with 80 tools** is [available on PyPI](https://pypi.org/project/quantdinger-mcp/0.9.0/). Install or upgrade:
 
----
+```bash
+python -m pip install --upgrade "quantdinger-mcp==0.9.0"
+```
 
-## Step 1 — Pick a backend, then issue an agent token
+Alternatively, use `pipx install 'quantdinger-mcp==0.9.0'` for an isolated installation or `uvx quantdinger-mcp==0.9.0` to run directly. To install this checkout, run `python -m pip install ./mcp_server` from the repository root; for development, use `python -m pip install -e './mcp_server[dev]'`. New tools also require the corresponding backend and worker update.
 
-The MCP client config in Step 2 is **identical** for both backends — only the
-value of `QUANTDINGER_BASE_URL` changes.
+For the new read-only views, deploy the matching Agent Gateway first. Use `runtime_overview(view="assets", scope="paper", symbol="00700.HK", market="HKStock")` to look up one holding. An older gateway may return a 501 compatibility error through MCP. Calls without arguments remain compatible.
 
-### Path A · Hosted ([ai.quantdinger.com](https://ai.quantdinger.com)) — 30 seconds
+Set these environment variables in the MCP client process:
 
-Best for: trying QuantDinger from Cursor / Claude Code without installing
-anything; demos; research notebooks against shared datasets.
+```text
+QUANTDINGER_BASE_URL=http://localhost:8888
+QUANTDINGER_AGENT_TOKEN=qd_agent_xxx
+```
 
-1. Sign up at [ai.quantdinger.com](https://ai.quantdinger.com).
-2. Open **Profile → My Agent Token** → **Issue Token**.
-3. `QUANTDINGER_BASE_URL=https://ai.quantdinger.com`.
+Run `quantdinger-mcp` for the default `stdio` transport. For network use, set `QUANTDINGER_MCP_TRANSPORT=sse` or `streamable-http`, plus optional `QUANTDINGER_MCP_HOST` and `QUANTDINGER_MCP_PORT`.
 
-The hosted SaaS instance allows **T** (Trading) scope for each user’s own
-tenant. Tokens are **paper-only by default**; live execution still requires
-`paper_only=false`, `ack_live_trading_risk=true` at issuance, and
-`AGENT_LIVE_TRADING_ENABLED=true` on the server.
+Use the actual backend origin for `QUANTDINGER_BASE_URL`, without `/api/agent/v1`. In PowerShell, use `$env:NAME = 'value'` to set each variable.
 
-**SaaS risks (system + funds):**
+Non-loopback network listeners are denied by default unless `QUANTDINGER_MCP_AUTH_TOKEN` is set to a distinct secret of at least 32 characters. Configure `QUANTDINGER_MCP_PUBLIC_URL` to the externally reachable HTTPS base URL and send the inbound token as a Bearer token from the MCP client. The inbound token protects the MCP listener; `QUANTDINGER_AGENT_TOKEN` remains the separate upstream tenant credential.
 
-- **User funds:** Agent misconfiguration or prompt injection can trigger real
-  orders once live mode is enabled; a leaked token grants API access within its
-  scopes until revoked.
-- **System / multi-tenant:** Many concurrent agents stress DB pools, job workers,
-  and exchange rate limits; audit logs do not replace human review; opening T on
-  SaaS expands platform operational and compliance responsibility.
+## Client configuration
 
-### Path B · Self-hosted (this repo) — production, private data, live trading
-
-Best for: anyone with their own exchange keys, anyone with private
-strategies/data, teams behind a VPN, or anyone who eventually wants live
-execution.
-
-1. Bring up the stack per the [root README's "Try in 2 minutes"](../../README.md#try-in-2-minutes).
-2. Log in, open **Profile → My Agent Token** (admins may also use **Sidebar → Agent Tokens** at `/agent-tokens` for audit).
-3. `QUANTDINGER_BASE_URL=http://localhost:8888` (or your LAN URL).
-
-You decide scopes (incl. **T**), market/instrument allowlists, rate limits,
-and whether `AGENT_LIVE_TRADING_ENABLED=true` is ever flipped.
-
-### Issue the token (either path)
-
-1. Click **Issue Token** → name it (`cursor-mcp`, `claude-research`, …).
-2. Pick scopes — start with **R + B** (read + backtest); add **W** to let the
-   agent save indicators and create/edit strategies.
-3. Copy the token **once** — the dialog shows the full string once; the
-   server only keeps a SHA-256 hash.
-
-Prefer the CLI? See [`AGENT_QUICKSTART.md`](AGENT_QUICKSTART.md) for the
-equivalent `curl`.
-
----
-
-## Step 2 — Wire the MCP server into your AI client
-
-The MCP server lives in [`mcp_server/`](../../mcp_server/). Two transports work
-everywhere:
-
-### A. Local stdio (Cursor, Claude Code, Codex desktop, etc.)
-
-The server is published on PyPI as
-[`quantdinger-mcp`](https://pypi.org/project/quantdinger-mcp/). Drop this into
-`.cursor/mcp.json`, `~/.config/claude/claude_desktop_config.json`, or your
-client's equivalent (template: [`cursor-mcp.example.json`](cursor-mcp.example.json)):
+A typical stdio client entry is:
 
 ```json
 {
   "mcpServers": {
     "quantdinger": {
-      "command": "uvx",
-      "args": ["quantdinger-mcp"],
+      "command": "quantdinger-mcp",
       "env": {
-        "QUANTDINGER_BASE_URL":    "http://localhost:8888",
-        "QUANTDINGER_AGENT_TOKEN": "qd_agent_xxxxxxxx"
+        "QUANTDINGER_BASE_URL": "http://localhost:8888",
+        "QUANTDINGER_AGENT_TOKEN": "qd_agent_xxx"
       }
     }
   }
 }
 ```
 
-`uvx` ([install uv](https://docs.astral.sh/uv/getting-started/installation/))
-downloads + caches the package on first run; no virtualenv setup. If you
-prefer pip:
+Keep the configuration private. Prefer an environment-secret facility when the client supports one.
 
-```bash
-pip install quantdinger-mcp
-# then use {"command": "quantdinger-mcp", "args": []}
-```
+If the executable is not on the client's PATH, set `command` to its absolute path in the installed Python environment. Restart the MCP client after upgrading; check `check_health`, `whoami` and `get_capabilities` to verify the server, token and workflow support separately.
 
-For Claude Code's CLI helper:
+## Expected workflow
 
-```bash
-claude mcp add quantdinger \
-  --env QUANTDINGER_BASE_URL=http://localhost:8888 \
-  --env QUANTDINGER_AGENT_TOKEN=qd_agent_xxxxxxxx \
-  -- uvx quantdinger-mcp
-```
+- Use market tools for discovery and OHLCV reads.
+- Use universe, factor, and watchlist tools for research workspace inputs.
+- Run unified single-factor, multi-factor or weighted-combination studies with `submit_factor_study`; manage owned custom factors through the expression/library tools.
+- Discover strategy parameters, estimate a budget, then submit AI/TPE/random/grid evolution. Full-period comparison is the default; segmented validation is optional.
+- Read saved factor/backtest history and large result sections in pages.
+- Submit 1–20 explicit parameter sets with `submit_backtest_batch` under shared dates and costs; ordinary backtest pricing applies per candidate.
+- Read frozen source, parameters, data coverage and execution settings with `get_backtest_evidence`; filter saved history and compare owned runs with `compare_backtest_runs` without starting new backtests.
+- Check model prices and actual usage before/after AI-guided evolution. Factor studies and non-AI evolution do not consume research/evolution credits; ordinary backtests have a separate configurable price.
+- Use indicator tools only for chart artifacts.
+- Compile Strategy API V2 code before saving it.
+- Save private Strategy API V2 sources and inspect version history.
+- Create stopped deployments from saved V2 source IDs.
+- Use bounded job polling or SSE streaming for backtest results.
+- Use broker and execution observation tools only for reads; credential secrets are never exposed.
+- Use N-scope signal-alert tools for notification automation.
+- Supply a unique `idempotency_key` to every mutating W/B/N/T tool.
+- Require explicit confirmation before restoring source versions, cancelling jobs, deleting alerts, delivering notifications, stopping runtime state, emergency-stopping trading, or placing any order.
 
-### B. Remote HTTP (cloud agents, browser IDEs, anything that can't spawn subprocesses)
+The strategy manifest owns market, instrument, frequency, warmup, dependency, and leverage scope. Do not pass those as alternate backtest fields.
 
-Run the MCP server as a long-lived service, then point clients at the URL:
-
-```bash
-QUANTDINGER_BASE_URL=https://your-host \
-QUANTDINGER_AGENT_TOKEN=qd_agent_xxxxxxxx \
-QUANTDINGER_MCP_TRANSPORT=streamable-http \
-QUANTDINGER_MCP_HOST=0.0.0.0 \
-QUANTDINGER_MCP_PORT=7800 \
-quantdinger-mcp
-# clients connect to http://your-host:7800
-```
-
-Use `QUANTDINGER_MCP_TRANSPORT=sse` instead for clients that only speak the
-older SSE transport. Put a reverse proxy in front for TLS and IP allowlisting.
-
----
-
-## Step 3 — Talk to your agent
-
-Restart the IDE, then ask things like:
-
-- *"Call `get_indicator_authoring_contract`, then write and validate a Keltner
-  breakout indicator."*
-- *"Pull the last 90 daily candles for BTC/USDT and tell me what the regime
-  detector says."*
-- *"Backtest the indicator with `strict_mode=true` on ETH/USDT 4h between
-  2024-01-01 and 2024-06-30; use `wait_for_job` for the result."*
-- *"Create a strategy named **eth-trend-bot**, use the indicator I just
-  saved, leave it in `stopped` state."*
-
-### MCP tools vs REST
-
-The MCP server wraps **Read (R), Workspace write (W), and Backtest (B)** tools
-only. It does **not** expose trading (`quick-trade/*`), admin token APIs, or
-credential vault access — even if your token has those scopes. That boundary
-is intentional.
-
-Long-running jobs: prefer MCP `wait_for_job` or bounded `stream_job_until_done`
-(capped by `QUANTDINGER_MCP_JOB_STREAM_MAX_*` env vars). Raw Gateway SSE is
-still available at `GET /api/agent/v1/jobs/{id}/stream` for custom clients.
-
-`submit_ai_optimize` requires `confirm_llm_usage=true` in MCP to acknowledge
-LLM quota consumption.
-
-Every Gateway call shows up under **Agent Tokens → Audit log** with route,
-scope class, status code, and duration.
-
----
-
-## Using QuantDinger as a *coding* agent context
-
-If you're editing this repo with Cursor / Claude Code / Codex, the repo also
-ships a Cursor Skill at
-[`.cursor/skills/quantdinger-agent-workflow/SKILL.md`](../../.cursor/skills/quantdinger-agent-workflow/SKILL.md)
-that explains the Agent Gateway internals, red lines (no real keys, paper-only
-by default), and where to verify changes. Read
-[`AGENT_ENVIRONMENT_DESIGN.md`](AGENT_ENVIRONMENT_DESIGN.md) for the full
-layered-contracts model.
-
----
-
-## Deeper references
-
-- [AI Integration design](AI_INTEGRATION_DESIGN.md) — the layered-contracts
-  model and how external AI agents consume the Gateway.
-- [Quickstart with `curl`](AGENT_QUICKSTART.md) — language-agnostic
-  walkthrough that issues a token, calls a few endpoints, runs a paper trade.
-- [OpenAPI 3.0 spec](agent-openapi.json) — machine-readable contract for
-  `/api/agent/v1`.
-- [MCP server README](../../mcp_server/README.md) — installation, env vars,
-  and developer notes for the `quantdinger-mcp` package itself.
+See the [complete tool inventory and workflows](../../mcp_server/README.md). Exact MCP argument schemas come from `tools/list`; HTTP fields and scopes are defined in [Agent OpenAPI](agent-openapi.json). Strategy startup, factor-to-strategy generation and financial/K-line synchronization are not exposed as MCP tools.

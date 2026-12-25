@@ -18,22 +18,30 @@ notification_config = {
 from __future__ import annotations
 
 import base64
-import html
-import hmac
 import hashlib
+import hmac
+import html
+import ipaddress
 import json
 import os
+import socket
 import smtplib
 import time
-import urllib.parse
 from datetime import datetime, timezone
 from email.message import EmailMessage
 from typing import Any, Dict, List, Optional, Tuple
-
+from urllib.parse import quote_plus, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo
 
 import requests
 
+from app.services.notifications.email_templates import (
+    email_messages,
+    render_detail_email,
+    render_strategy_event_email,
+    render_test_email,
+    strategy_messages,
+)
 from app.utils.db import get_db_connection
 from app.utils.logger import get_logger
 from app.utils.notification_display import with_display
@@ -41,236 +49,190 @@ from app.utils.notification_display import with_display
 logger = get_logger(__name__)
 
 
-# ============================================================
-# Webhook dialect detection & payload adaptation
-# ============================================================
-#
-# QuantDinger's webhook channel was originally generic: it POSTed our
-# own JSON schema (event/strategy/instrument/signal/order/...) to whatever
-# URL the user supplied. That works fine for self-hosted automation
-# endpoints, but most users actually point this at a group-chat bot —
-# Feishu/Lark, DingTalk, WeCom, Slack. Those bots reject any envelope
-# that isn't theirs and (worse for Feishu/DingTalk/WeCom) typically
-# return HTTP 200 with an error body, making the failure silent: the
-# user clicks "Test", sees a success toast, and nothing arrives in the
-# group.
-#
-# The helpers below auto-detect the dialect from the URL host and
-# translate our payload into the vendor's required schema. For
-# generic/self-hosted URLs we keep emitting the original schema so
-# existing integrations keep working untouched.
+def _shorten(value: Any, max_len: int = 200) -> str:
+    text = str(value or "")
+    return text if len(text) <= max_len else text[: max(0, max_len - 3)] + "..."
 
-_WEBHOOK_DIALECT_PATTERNS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
-    ('feishu', (
-        'open.feishu.cn/open-apis/bot/v2/hook/',
-        'open.larksuite.com/open-apis/bot/v2/hook/',
-        'open.larkoffice.com/open-apis/bot/v2/hook/',
-        'www.larksuite.com/open-apis/bot/v2/hook/',
-    )),
-    ('dingtalk', ('oapi.dingtalk.com/robot/send',)),
-    ('wecom', ('qyapi.weixin.qq.com/cgi-bin/webhook/send',)),
-    ('slack', ('hooks.slack.com/services/',)),
-)
+
+def _host_matches(host: str, *allowed_hosts: str) -> bool:
+    normalized = str(host or "").strip().lower().rstrip(".")
+    return any(
+        normalized == allowed or normalized.endswith(f".{allowed}")
+        for allowed in allowed_hosts
+    )
+
+
+def _validate_outbound_http_url(
+    url: str,
+    *,
+    allowed_hosts: tuple[str, ...] = (),
+) -> Tuple[str, str]:
+    raw = str(url or "").strip()
+    if not raw or len(raw) > 4096:
+        return "", "invalid_webhook_url"
+    try:
+        parsed = urlsplit(raw)
+        host = str(parsed.hostname or "").strip().lower().rstrip(".")
+        port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+    except ValueError:
+        return "", "invalid_webhook_url"
+    if parsed.scheme.lower() not in {"http", "https"} or not host:
+        return "", "invalid_webhook_url"
+    if parsed.username is not None or parsed.password is not None:
+        return "", "webhook_credentials_not_allowed"
+    if allowed_hosts and not _host_matches(host, *allowed_hosts):
+        return "", "webhook_host_not_allowed"
+
+    allow_private = str(os.getenv("SIGNAL_WEBHOOK_ALLOW_PRIVATE_HOSTS") or "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+    if not allow_private:
+        try:
+            addresses = {
+                str(info[4][0]).split("%", 1)[0]
+                for info in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            }
+        except (OSError, ValueError):
+            return "", "webhook_host_unresolvable"
+        if not addresses:
+            return "", "webhook_host_unresolvable"
+        try:
+            if any(not ipaddress.ip_address(address).is_global for address in addresses):
+                return "", "webhook_private_address_blocked"
+        except ValueError:
+            return "", "webhook_host_unresolvable"
+    return raw, ""
+
+
+def _fmt_float(value: Any, max_decimals: int = 8) -> str:
+    try:
+        num = float(value or 0)
+    except Exception:
+        return "0"
+    if not num:
+        return "0"
+    text = f"{num:.{max(0, int(max_decimals))}f}".rstrip("0").rstrip(".")
+    return text or "0"
+
+
+def _signal_payload_text(payload: Dict[str, Any]) -> str:
+    strategy = (payload or {}).get("strategy") or {}
+    instrument = (payload or {}).get("instrument") or {}
+    sig = (payload or {}).get("signal") or {}
+    order = (payload or {}).get("order") or {}
+    trace = (payload or {}).get("trace") or {}
+
+    symbol = str(instrument.get("symbol") or "-")
+    action = str(sig.get("action") or "signal").upper()
+    side = str(sig.get("side") or "").upper()
+    signal_type = str(sig.get("type") or "-")
+    price = _fmt_float(order.get("ref_price") or 0.0, max_decimals=10)
+    stake = _fmt_float(order.get("stake_amount") or 0.0, max_decimals=12)
+    strategy_text = f"{strategy.get('name') or '-'} (#{int(strategy.get('id') or 0)})"
+
+    lines = [
+        f"{email_messages()['signal_title']} - {symbol} - {' '.join([action, side]).strip()}",
+        f"Strategy: {strategy_text}",
+        f"Symbol: {symbol}",
+        f"Signal: {signal_type}",
+        f"Reference price: {price}",
+        f"Stake: {stake}",
+    ]
+    if trace.get("pending_order_id"):
+        lines.append(f"Pending order: {int(trace.get('pending_order_id'))}")
+    if trace.get("mode"):
+        lines.append(f"Mode: {trace.get('mode')}")
+    if payload.get("timestamp_display") or payload.get("timestamp_iso"):
+        label = str(payload.get("time_label") or "Time")
+        lines.append(f"{label}: {payload.get('timestamp_display') or payload.get('timestamp_iso')}")
+    return "\n".join(lines)
+
+
+def _profile_test_text(payload: Dict[str, Any]) -> str:
+    title = str((payload or {}).get("title") or email_messages()["test_title"])
+    message = str((payload or {}).get("message") or "This channel is configured correctly.")
+    return f"{title}\n{message}"
+
+
+def _payload_text(payload: Dict[str, Any]) -> str:
+    event = str((payload or {}).get("event") or "")
+    if event == "qd.signal":
+        return _signal_payload_text(payload)
+    if event == "qd.profile_test":
+        return _profile_test_text(payload)
+
+    display = (payload or {}).get("display") or {}
+    if isinstance(display, dict):
+        for key in ("plain", "message", "title"):
+            value = display.get(key)
+            if value:
+                return str(value)
+    for key in ("plain", "message", "title", "event"):
+        value = (payload or {}).get(key)
+        if value:
+            return str(value)
+    return json.dumps(payload or {}, ensure_ascii=False, default=str)
 
 
 def _detect_webhook_dialect(url: str) -> str:
-    """
-    Sniff the URL and return the vendor dialect name, or 'generic' for
-    self-hosted endpoints. Keep the prefix check substring-based so
-    minor URL variations (regional subdomains, query suffixes) still
-    match.
-    """
-    u = (url or '').lower()
-    for dialect, prefixes in _WEBHOOK_DIALECT_PATTERNS:
-        if any(p in u for p in prefixes):
-            return dialect
-    return 'generic'
-
-
-def _shorten(s: str, limit: int = 4000) -> str:
-    s = str(s or '')
-    return s if len(s) <= limit else (s[:limit] + '…')
-
-
-def _build_webhook_text(payload: Dict[str, Any]) -> Tuple[str, str]:
-    """
-    Distill our internal payload into (title, body) plain text suitable
-    for forwarding to a group-chat bot. We deliberately do NOT trust
-    the bot to render arbitrary HTML — Feishu accepts markdown only in
-    "post"/"interactive" envelopes, not in "text". Markdown bullets are
-    kept lightweight (newline-separated key/value pairs) so they look
-    OK in every vendor that supports text or markdown.
-    """
-    p = payload or {}
-
-    explicit_title = str(p.get('title') or '').strip()
-    explicit_msg = str(p.get('message') or '').strip()
-    if explicit_title or explicit_msg:
-        return (explicit_title or 'QuantDinger'), (explicit_msg or '')
-
-    strategy = p.get('strategy') or {}
-    instrument = p.get('instrument') or {}
-    sig = p.get('signal') or {}
-    order = p.get('order') or {}
-
-    sname = str(strategy.get('name') or '').strip()
-    sym = str(instrument.get('symbol') or '').strip()
-    stype = str(sig.get('type') or sig.get('action') or '').strip()
-    side = str(sig.get('side') or '').strip()
-
-    title_bits: List[str] = []
-    if sname:
-        title_bits.append(sname)
-    if sym:
-        title_bits.append(sym)
-    if stype:
-        title_bits.append(stype.upper())
-    title = ' · '.join(title_bits) if title_bits else 'QuantDinger 信号'
-
-    body_lines: List[str] = []
-    if sname:
-        body_lines.append(f"策略: {sname}")
-    if sym:
-        body_lines.append(f"标的: {sym}")
-    if stype:
-        body_lines.append(f"信号: {stype}")
-    if side:
-        body_lines.append(f"方向: {side}")
-    try:
-        ref_price = float(order.get('ref_price') or 0)
-        if ref_price > 0:
-            body_lines.append(f"价格: {_fmt_float(ref_price)}")
-    except Exception:
-        pass
-    try:
-        stake = float(order.get('stake_amount') or 0)
-        if stake > 0:
-            body_lines.append(f"金额: {_fmt_float(stake)}")
-    except Exception:
-        pass
-    ts_iso = str(p.get('timestamp_iso') or '').strip()
-    if ts_iso:
-        body_lines.append(f"时间: {ts_iso}")
-
-    if not body_lines:
-        body_lines.append(_shorten(json.dumps(p, ensure_ascii=False), 800))
-
-    return title, "\n".join(body_lines)
+    parsed = urlsplit(str(url or ""))
+    host = str(parsed.hostname or "").lower().rstrip(".")
+    path = str(parsed.path or "")
+    if _host_matches(host, "discord.com", "discordapp.com") and path.startswith("/api/webhooks/"):
+        return "discord"
+    if _host_matches(host, "open.feishu.cn", "open.larksuite.com"):
+        return "feishu"
+    if _host_matches(host, "oapi.dingtalk.com"):
+        return "dingtalk"
+    if _host_matches(host, "qyapi.weixin.qq.com", "work.weixin.qq.com"):
+        return "wecom"
+    if _host_matches(host, "hooks.slack.com"):
+        return "slack"
+    return "generic"
 
 
 def _adapt_payload_for_dialect(dialect: str, payload: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    Translate the internal payload to the vendor's required JSON.
-
-    Each branch is documented inline because the field names differ
-    across platforms in ways that are easy to mis-remember:
-
-    - 飞书/Lark text 机器人: ``{msg_type: 'text', content: {text}}``
-    - 钉钉机器人 markdown:    ``{msgtype: 'markdown', markdown: {title, text}}``
-    - 企微/WeCom markdown:    ``{msgtype: 'markdown', markdown: {content}}``
-    - Slack incoming webhook: ``{text}``
-    """
-    title, body = _build_webhook_text(payload)
-
-    if dialect == 'feishu':
-        # Feishu/Lark text content cap is around 30k chars but the chat
-        # UI gets unreadable far before that; clamp at ~4k.
-        return {
-            "msg_type": "text",
-            "content": {"text": f"{title}\n{_shorten(body)}"},
-        }
-    if dialect == 'dingtalk':
-        # DingTalk markdown body must be non-empty *and* contain at
-        # least one of the keywords the bot was created with — but
-        # that's a user-config issue we can't fix here. The "###" prefix
-        # at least makes title visible.
-        return {
-            "msgtype": "markdown",
-            "markdown": {"title": _shorten(title, 64), "text": f"### {title}\n\n{_shorten(body)}"},
-        }
-    if dialect == 'wecom':
-        return {
-            "msgtype": "markdown",
-            "markdown": {"content": f"### {title}\n\n{_shorten(body, 4000)}"},
-        }
-    if dialect == 'slack':
-        return {"text": f"*{title}*\n{_shorten(body)}"}
-    return payload
+    text = _payload_text(payload)
+    if dialect == "feishu":
+        return {"msg_type": "text", "content": {"text": text}}
+    if dialect in ("dingtalk", "wecom"):
+        return {"msgtype": "text", "text": {"content": text}}
+    if dialect == "slack":
+        return {"text": text}
+    return payload or {}
 
 
-def _feishu_sign(secret: str, timestamp_str: str) -> str:
-    """
-    Feishu custom-bot signing algorithm.
-
-    Algorithm (per docs):
-      key = timestamp + "\\n" + secret  (utf-8)
-      digest = HMAC-SHA256(key, b"")
-      sign = base64(digest)
-
-    The timestamp and sign are then placed *inside* the JSON body, not
-    in headers. See:
-    https://open.feishu.cn/document/client-docs/bot-v3/add-custom-bot
-    """
-    key = f"{timestamp_str}\n{secret}".encode('utf-8')
-    digest = hmac.new(key, b"", hashlib.sha256).digest()
-    return base64.b64encode(digest).decode('utf-8')
+def _feishu_sign(secret: str, timestamp: str) -> str:
+    string_to_sign = f"{timestamp}\n{secret}".encode("utf-8")
+    digest = hmac.new(string_to_sign, b"", hashlib.sha256).digest()
+    return base64.b64encode(digest).decode("utf-8")
 
 
 def _dingtalk_signed_url(url: str, secret: str) -> str:
-    """
-    DingTalk custom-bot signing.
-
-    Algorithm:
-      string_to_sign = timestamp_ms + "\\n" + secret
-      digest = HMAC-SHA256(secret, string_to_sign)
-      sign = url_encode(base64(digest))
-    Then append &timestamp=...&sign=... to the URL.
-    """
-    ts_ms = str(int(time.time() * 1000))
-    string_to_sign = f"{ts_ms}\n{secret}"
-    digest = hmac.new(secret.encode('utf-8'), string_to_sign.encode('utf-8'), hashlib.sha256).digest()
-    sign = urllib.parse.quote_plus(base64.b64encode(digest).decode('utf-8'))
-    sep = '&' if ('?' in url) else '?'
-    return f"{url}{sep}timestamp={ts_ms}&sign={sign}"
+    ts = str(int(time.time() * 1000))
+    string_to_sign = f"{ts}\n{secret}".encode("utf-8")
+    digest = hmac.new(secret.encode("utf-8"), string_to_sign, hashlib.sha256).digest()
+    sign = quote_plus(base64.b64encode(digest).decode("utf-8"))
+    parts = urlsplit(str(url))
+    sep = "&" if parts.query else ""
+    query = f"{parts.query}{sep}timestamp={ts}&sign={sign}"
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, query, parts.fragment))
 
 
 def _check_vendor_response(dialect: str, status_code: int, text: str) -> Tuple[bool, str]:
-    """
-    Group-chat bots typically return HTTP 200 even on logical failures
-    (invalid signature, wrong msg_type, missing keyword, etc.) and put
-    the real result inside the JSON body. This checker normalises
-    that so a "silent failure" actually surfaces as an error to the
-    caller.
-
-    Vendor success codes:
-      - 飞书:   {"code": 0, "msg": "ok"} or {"StatusCode": 0}
-      - 钉钉:   {"errcode": 0, "errmsg": "ok"}
-      - 企微:   {"errcode": 0, "errmsg": "ok"}
-      - Slack:  plain text "ok" with HTTP 200
-    """
-    if status_code < 200 or status_code >= 300:
-        return False, f"http_{status_code}:{_shorten(text, 300)}"
-
-    body = (text or '').strip()
-    if dialect == 'slack':
-        return (body.lower() == 'ok' or body.startswith('{')), (
-            '' if (body.lower() == 'ok' or body.startswith('{')) else f"slack_unexpected:{_shorten(body, 300)}"
-        )
-
-    if dialect in ('feishu', 'dingtalk', 'wecom'):
-        if not body or not body.startswith('{'):
-            # Non-JSON 200 — vendor SDK still sometimes does this.
-            return True, ""
-        try:
-            obj = json.loads(body)
-        except Exception:
-            return True, ""
-        code = obj.get('code', obj.get('errcode', obj.get('StatusCode')))
-        if code in (0, '0', None):
-            return True, ""
-        msg = obj.get('msg') or obj.get('errmsg') or ''
-        return False, f"{dialect}_error:code={code}:{_shorten(msg, 200)}"
-
+    if not (200 <= int(status_code or 0) < 300):
+        return False, f"http_{status_code}"
+    try:
+        data = json.loads(text or "{}")
+    except Exception:
+        data = {}
+    if dialect in ("feishu", "dingtalk", "wecom") and isinstance(data, dict):
+        code = data.get("StatusCode", data.get("code", data.get("errcode", 0)))
+        if str(code) not in ("", "0", "200"):
+            return False, "vendor_error"
     return True, ""
 
 
@@ -316,17 +278,17 @@ def _signal_meta(signal_type: str) -> Dict[str, str]:
     return {"action": action, "side": side, "type": st}
 
 
-def _load_user_timezone_for_strategy(strategy_id: int) -> str:
+def _load_user_notification_preferences_for_strategy(strategy_id: int) -> Dict[str, Any]:
     try:
         sid = int(strategy_id)
     except Exception:
-        return ""
+        return {}
     try:
         with get_db_connection() as db:
             cur = db.cursor()
             cur.execute(
                 """
-                SELECT COALESCE(u.timezone, '') AS tz
+                SELECT COALESCE(u.timezone, '') AS tz, u.notification_settings
                 FROM qd_strategies_trading s
                 JOIN qd_users u ON u.id = s.user_id
                 WHERE s.id = ?
@@ -335,9 +297,10 @@ def _load_user_timezone_for_strategy(strategy_id: int) -> str:
             )
             row = cur.fetchone() or {}
             cur.close()
-        return str(row.get("tz") or "").strip()
+        settings = _safe_json(row.get("notification_settings"))
+        return {"timezone": str(row.get("tz") or "").strip(), "language": settings.get("language")}
     except Exception:
-        return ""
+        return {}
 
 
 def _utc_ts_to_user_display(now: int, user_timezone: str) -> Tuple[str, str, str]:
@@ -353,32 +316,14 @@ def _utc_ts_to_user_display(now: int, user_timezone: str) -> Tuple[str, str, str
         return iso, iso, "Time (UTC)"
 
 
-def _fmt_float(value: Any, *, max_decimals: int = 10) -> str:
-    try:
-        v = float(value or 0.0)
-    except Exception:
-        v = 0.0
-    s = f"{v:.{int(max_decimals)}f}"
-    s = s.rstrip("0").rstrip(".")
-    return s or "0"
 
 
 class SignalNotifier:
-    """
-    Notify signal events across channels.
+    """Send strategy and monitoring signals to the user's notification channels.
 
-    通知配置说明:
-    - 用户在个人中心配置自己的通知设置（telegram_bot_token, telegram_chat_id, email 等）
-    - 创建策略/监控时，系统自动使用用户配置的通知目标
-
-    公共服务配置（管理员在系统设置中配置）:
-    - SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, SMTP_FROM, SMTP_USE_TLS
-      (邮件服务，所有用户共用)
-    - TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_FROM_NUMBER
-      (短信服务，所有用户共用)
-
-    可选的环境变量:
-    - SIGNAL_NOTIFY_TIMEOUT_SEC: HTTP timeout (default: 6)
+    Users configure recipients and personal bot credentials in their profile.
+    Administrators configure shared SMTP and Twilio services in system settings.
+    SIGNAL_NOTIFY_TIMEOUT_SEC controls the HTTP timeout in seconds (default 6).
     """
 
     def __init__(self) -> None:
@@ -387,7 +332,6 @@ class SignalNotifier:
         except Exception:
             self.timeout_sec = 6.0
 
-        # 公共 SMTP 配置（管理员在系统设置中配置）
         self.smtp_host = (os.getenv("SMTP_HOST") or "").strip()
         try:
             self.smtp_port = int(os.getenv("SMTP_PORT") or "587")
@@ -404,6 +348,71 @@ class SignalNotifier:
         self.twilio_token = (os.getenv("TWILIO_AUTH_TOKEN") or "").strip()
         self.twilio_from = (os.getenv("TWILIO_FROM_NUMBER") or "").strip()
 
+    def notify_strategy_stopped(
+        self, *, strategy_id: int, strategy_name: str, reason: str,
+        consecutive_failures: int, notification_config: Dict[str, Any],
+        failure_unit: str = "order",
+    ) -> Dict[str, Dict[str, Any]]:
+        cfg = _safe_json(notification_config)
+        messages = strategy_messages(cfg.get("language"))
+        title = messages["title"]
+        body_key = "batch_body" if failure_unit == "rebalance" else "body"
+        message = messages[body_key].format(name=strategy_name, id=strategy_id, count=consecutive_failures, reason=reason)
+        payload = {"event": "qd.strategy.stopped", "strategy_id": strategy_id, "reason": reason,
+                   "consecutive_failures": consecutive_failures, "failure_unit": failure_unit}
+        # Always leave an in-app stop notice; external channels follow opt-ins.
+        channels = list(dict.fromkeys(["browser", *_as_list(cfg.get("channels"))]))
+        return self._notify_strategy_event(
+            strategy_id=strategy_id, strategy_name=strategy_name, signal_type="strategy_stopped",
+            cfg={**cfg, "channels": channels}, title=title, message=message, payload=payload,
+        )
+
+    def notify_rebalance_summary(
+        self, *, strategy_id: int, strategy_name: str, group_id: str,
+        execution_mode: str, orders: List[Dict[str, Any]], notification_config: Dict[str, Any],
+    ) -> Dict[str, Dict[str, Any]]:
+        cfg = _safe_json(notification_config)
+        messages = strategy_messages(cfg.get("language"))["rebalance"]
+        counts = {key: sum(order["summary_status"] == key for order in orders) for key in messages["statuses"]}
+        lines = [messages["header"].format(name=strategy_name, id=strategy_id, batch=group_id[:12], total=len(orders)),
+                 messages["modes"].get(execution_mode, execution_mode),
+                 " | ".join(f"{label}: {counts[key]}" for key, label in messages["statuses"].items()), ""]
+        for order in orders:
+            action = str(order.get("signal_type") or "")
+            lines.append(messages["row"].format(
+                symbol=str(order.get("symbol") or ""), action=messages["actions"].get(action, action),
+                quantity=_fmt_float(order.get("amount"), 12), filled=_fmt_float(order.get("filled"), 12),
+                status=messages["statuses"][order["summary_status"]],
+                error=_shorten(order.get("last_error"), 300),
+            ))
+        lines.extend(["", messages["footnote"]])
+        message = "\n".join(lines)
+        payload = {
+            "event": "qd.strategy.rebalance", "strategy_id": strategy_id,
+            "group_id": group_id, "execution_mode": execution_mode, "counts": counts,
+            "orders": [{
+                "id": order.get("id"), "symbol": str(order.get("symbol") or ""),
+                "signal_type": str(order.get("signal_type") or ""),
+                "amount": _fmt_float(order.get("amount"), 12),
+                "filled": _fmt_float(order.get("filled"), 12),
+                "status": order["summary_status"], "error": _shorten(order.get("last_error"), 300),
+            } for order in orders],
+        }
+        return self._notify_strategy_event(
+            strategy_id=strategy_id, strategy_name=strategy_name, signal_type="rebalance_summary",
+            cfg=cfg, title=messages["title"], message=message, payload=payload,
+        )
+
+    def _notify_strategy_event(self, *, strategy_id, strategy_name, signal_type, cfg, title, message, payload):
+        payload = {**payload, "version": 1, "timestamp": int(time.time()),
+                   "strategy": {"id": strategy_id, "name": strategy_name}, "title": title, "message": message}
+        return self._deliver_channels(
+            strategy_id=strategy_id, symbol="", signal_type=signal_type,
+            cfg=cfg, channels=_as_list(cfg.get("channels")) or ["browser"], payload=payload,
+            rendered={"title": title, "plain": message,
+                      "email_html": render_strategy_event_email(payload, cfg.get("language", "en-US"))},
+        )
+
     def notify_signal(
         self,
         *,
@@ -417,15 +426,16 @@ class SignalNotifier:
         notification_config: Optional[Dict[str, Any]] = None,
         extra: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Dict[str, Any]]:
-        cfg = _safe_json(notification_config or {})
+        cfg = dict(_safe_json(notification_config or {}))
         channels = _as_list(cfg.get("channels"))
         if not channels:
             channels = ["browser"]
 
-        targets = _safe_json(cfg.get("targets") or {})
         extra = extra if isinstance(extra, dict) else {}
 
-        user_tz = _load_user_timezone_for_strategy(int(strategy_id))
+        preferences = _load_user_notification_preferences_for_strategy(int(strategy_id))
+        cfg["language"] = cfg.get("language") or preferences.get("language") or "en-US"
+        user_tz = preferences.get("timezone", "")
         payload = self._build_payload(
             strategy_id=strategy_id,
             strategy_name=strategy_name,
@@ -437,9 +447,7 @@ class SignalNotifier:
             extra=extra,
             user_timezone=user_tz,
         )
-        rendered = self._render_messages(payload)
-        title = rendered.get("title") or ""
-        message_plain = rendered.get("plain") or ""
+        rendered = self._render_messages(payload, language=cfg.get("language", "en-US"))
 
         strategy = (payload or {}).get("strategy") or {}
         instrument = (payload or {}).get("instrument") or {}
@@ -465,6 +473,16 @@ class SignalNotifier:
             },
         )
 
+        return self._deliver_channels(
+            strategy_id=strategy_id, symbol=symbol, signal_type=signal_type, cfg=cfg,
+            channels=channels, payload=payload, rendered=rendered,
+        )
+
+    def _deliver_channels(self, *, strategy_id, symbol, signal_type, cfg, channels, payload, rendered):
+        targets = _safe_json(cfg.get("targets") or {})
+        title = rendered.get("title") or ""
+        message_plain = rendered.get("plain") or ""
+        channels = list(dict.fromkeys(str(ch or "").strip().lower() for ch in channels))
         results: Dict[str, Dict[str, Any]] = {}
         for ch in channels:
             c = (ch or "").strip().lower()
@@ -515,7 +533,7 @@ class SignalNotifier:
                         chat_id=chat_id,
                         text=rendered.get("telegram_html") or message_plain,
                         token_override=token_override,
-                        parse_mode="HTML",
+                        parse_mode="HTML" if rendered.get("telegram_html") else "",
                     )
                 elif c == "email":
                     to_email = (targets.get("email") or "").strip()
@@ -530,15 +548,12 @@ class SignalNotifier:
                     ok, err = self._notify_phone(to_phone=to_phone, body=message_plain)
                 else:
                     ok, err = False, f"unsupported_channel:{c}"
-            except Exception as e:
-                ok, err = False, str(e)
+            except Exception:
+                ok, err = False, "delivery_failed"
 
             results[c] = {"ok": bool(ok), "error": (err or "")}
             if not ok and c in ("webhook", "discord"):
-                # Keep logs high-signal and avoid leaking full URLs (webhook URLs contain secrets).
-                logger.info(
-                    f"notify failed: channel={c} strategy_id={strategy_id} symbol={symbol} signal={signal_type} err={err}"
-                )
+                logger.info("notify failed: channel=%s strategy_id=%s", c, strategy_id)
 
         return results
 
@@ -596,86 +611,58 @@ class SignalNotifier:
             "extra": extra or {},
         }
 
-    def _render_messages(self, payload: Dict[str, Any]) -> Dict[str, str]:
-        strategy = (payload or {}).get("strategy") or {}
-        instrument = (payload or {}).get("instrument") or {}
-        sig = (payload or {}).get("signal") or {}
-        order = (payload or {}).get("order") or {}
-        trace = (payload or {}).get("trace") or {}
-
+    def _render_messages(self, payload: Dict[str, Any], language: str = "en-US") -> Dict[str, str]:
+        messages = email_messages(language)
+        labels = messages["signal_labels"]
+        actions = strategy_messages(language)["rebalance"]["actions"]
+        strategy = payload.get("strategy") or {}
+        instrument = payload.get("instrument") or {}
+        sig = payload.get("signal") or {}
+        order = payload.get("order") or {}
+        trace = payload.get("trace") or {}
         symbol = str(instrument.get("symbol") or "")
         stype = str(sig.get("type") or "")
-        action = str(sig.get("action") or "").upper()
-        side = str(sig.get("side") or "").upper()
-        title = f"QD Signal | {symbol} | {action} {side}".strip()
-
+        action_label = actions.get(stype, stype or labels["signal"])
+        title = f'{messages["signal_title"]} | {symbol} | {action_label}'
         price_s = _fmt_float(order.get("ref_price") or 0.0, max_decimals=10)
         stake_s = _fmt_float(order.get("stake_amount") or 0.0, max_decimals=12)
-        pending_id = int(trace.get("pending_order_id") or 0) if trace.get("pending_order_id") else 0
+        pending_id = int(trace.get("pending_order_id") or 0)
         mode = str(trace.get("mode") or "")
-        ts_iso = str(payload.get("timestamp_iso") or "")
-        ts_disp = str(payload.get("timestamp_display") or "") or ts_iso
-        ts_lbl = str(payload.get("time_label") or "Time")
-
-        plain_lines = [
-            "QuantDinger Signal",
-            f"Strategy: {strategy.get('name') or ''} (#{int(strategy.get('id') or 0)})",
-            f"Symbol: {symbol}",
-            f"Signal: {stype}",
-            f"Price: {price_s}",
-            f"Stake: {stake_s}",
+        mode_label = messages["signal_modes"].get(mode, mode)
+        ts_disp = str(payload.get("timestamp_display") or payload.get("timestamp_iso") or "")
+        original_label = str(payload.get("time_label") or "Time")
+        ts_lbl = labels["time"] + original_label[4:] if original_label.startswith("Time") else original_label
+        strategy_text = f"{strategy.get('name') or ''} (#{int(strategy.get('id') or 0)})"
+        rows = [
+            (labels["strategy"], strategy_text), (labels["symbol"], symbol),
+            (labels["signal"], action_label), (labels["price"], price_s), (labels["stake"], stake_s),
         ]
         if pending_id:
-            plain_lines.append(f"PendingOrder: {pending_id}")
+            rows.append((labels["pending"], str(pending_id)))
         if mode:
-            plain_lines.append(f"Mode: {mode}")
+            rows.append((labels["mode"], mode_label))
         if ts_disp:
-            plain_lines.append(f"{ts_lbl}: {ts_disp}")
-
-        # Telegram (HTML) message. Escape all dynamic values.
-        t_strategy = f"{strategy.get('name') or ''} (#{int(strategy.get('id') or 0)})"
-        telegram_lines = [
-            "<b>QuantDinger Signal</b>",
-            "",
-            f"<b>Strategy</b>: <code>{html.escape(str(t_strategy))}</code>",
-            f"<b>Symbol</b>: <code>{html.escape(symbol)}</code>",
-            f"<b>Signal</b>: <code>{html.escape(stype)}</code>",
-            f"<b>Price</b>: <code>{html.escape(price_s)}</code>",
-            f"<b>Stake</b>: <code>{html.escape(stake_s)}</code>",
-        ]
-        if pending_id:
-            telegram_lines.append(f"<b>PendingOrder</b>: <code>{pending_id}</code>")
-        if mode:
-            telegram_lines.append(f"<b>Mode</b>: <code>{html.escape(mode)}</code>")
-        if ts_disp:
-            telegram_lines.append(f"<b>{html.escape(ts_lbl)}</b>: <code>{html.escape(ts_disp)}</code>")
-        telegram_html = "\n".join([x for x in telegram_lines if x is not None])
-
-        # Email (HTML) message. Keep inline CSS for maximum compatibility.
+            rows.append((ts_lbl, ts_disp))
+        plain = "\n".join([messages["signal_title"], *[f"{key}: {value}" for key, value in rows]])
+        telegram_html = "\n".join([
+            f'<b>{html.escape(messages["signal_title"])}</b>', "",
+            *[f"<b>{html.escape(key)}</b>: {html.escape(value)}" for key, value in rows],
+            "", f'<i>{html.escape(messages["signal_note"])}</i>',
+        ])
         email_html = self._build_email_html(
-            title_text="QuantDinger Signal",
-            strategy_text=t_strategy,
-            symbol=symbol,
-            signal_type=stype,
-            price_text=price_s,
-            stake_text=stake_s,
-            pending_id=pending_id or None,
-            mode_text=mode or "",
-            timestamp_display=ts_disp or "",
-            time_row_label=ts_lbl or "Time",
+            title_text=messages["signal_title"], action_text=action_label,
+            strategy_text=strategy_text, symbol=symbol, signal_type=action_label,
+            price_text=price_s, stake_text=stake_s, pending_id=pending_id or None,
+            mode_text=mode_label, timestamp_display=ts_disp, time_row_label=ts_lbl,
+            language=language,
         )
-
-        return {
-            "title": title,
-            "plain": "\n".join(plain_lines),
-            "telegram_html": telegram_html,
-            "email_html": email_html,
-        }
+        return {"title": title, "plain": plain, "telegram_html": telegram_html, "email_html": email_html}
 
     def _build_email_html(
         self,
         *,
         title_text: str,
+        action_text: str,
         strategy_text: str,
         symbol: str,
         signal_type: str,
@@ -685,61 +672,26 @@ class SignalNotifier:
         mode_text: str,
         timestamp_display: str,
         time_row_label: str,
+        language: str = "en-US",
     ) -> str:
-        def esc(s: Any) -> str:
-            return html.escape(str(s or ""))
-
+        messages = email_messages(language)
+        labels = messages["signal_labels"]
         rows: List[Tuple[str, str]] = [
-            ("Strategy", strategy_text),
-            ("Symbol", symbol),
-            ("Signal", signal_type),
-            ("Price", price_text),
-            ("Stake", stake_text),
+            (labels["strategy"], strategy_text),
+            (labels["symbol"], symbol),
+            (labels["signal"], signal_type),
+            (labels["price"], price_text),
+            (labels["stake"], stake_text),
         ]
         if pending_id:
-            rows.append(("PendingOrder", str(int(pending_id))))
+            rows.append((labels["pending"], str(int(pending_id))))
         if mode_text:
-            rows.append(("Mode", mode_text))
+            rows.append((labels["mode"], mode_text))
         if timestamp_display:
-            rows.append((time_row_label or "Time", timestamp_display))
-
-        tr_html = "\n".join(
-            [
-                (
-                    "<tr>"
-                    "<td style='padding:10px 12px;border-top:1px solid #eaecef;color:#57606a;width:160px;'>"
-                    f"{esc(k)}"
-                    "</td>"
-                    "<td style='padding:10px 12px;border-top:1px solid #eaecef;color:#24292f;font-family:ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, \"Liberation Mono\", \"Courier New\", monospace;'>"
-                    f"{esc(v)}"
-                    "</td>"
-                    "</tr>"
-                )
-                for (k, v) in rows
-            ]
+            rows.append((time_row_label or labels["time"], timestamp_display))
+        return render_detail_email(
+            title_text, rows, subtitle=f"{symbol} · {action_text}", note=messages["signal_note"], language=language,
         )
-
-        return f"""\
-<!doctype html>
-<html>
-  <body style="margin:0;padding:0;background:#f6f8fa;">
-    <div style="max-width:640px;margin:0 auto;padding:24px;">
-      <div style="background:#111827;color:#ffffff;padding:16px 18px;border-radius:12px 12px 0 0;">
-        <div style="font-size:16px;letter-spacing:0.2px;font-weight:600;">{esc(title_text)}</div>
-        <div style="margin-top:6px;font-size:12px;color:#d1d5db;">{esc(timestamp_display) if timestamp_display else ""}</div>
-      </div>
-      <div style="background:#ffffff;border:1px solid #eaecef;border-top:0;border-radius:0 0 12px 12px;overflow:hidden;">
-        <table cellpadding="0" cellspacing="0" style="width:100%;border-collapse:collapse;">
-          {tr_html}
-        </table>
-        <div style="padding:14px 16px;color:#6e7781;font-size:12px;border-top:1px solid #eaecef;">
-          Generated by QuantDinger
-        </div>
-      </div>
-    </div>
-  </body>
-</html>
-"""
 
     def _notify_browser(
         self,
@@ -754,7 +706,6 @@ class SignalNotifier:
         user_id: int = None,
     ) -> Tuple[bool, str]:
         try:
-            now = int(time.time())
             # Get user_id from strategy if not provided
             if user_id is None:
                 if strategy_id is not None:
@@ -795,7 +746,7 @@ class SignalNotifier:
         except Exception as e:
             logger.warning(f"browser notify persist failed: {e}")
             logger.exception("browser.error")
-            return False, str(e)
+            return False, "delivery_failed"
 
     def _notify_webhook(
         self,
@@ -806,13 +757,12 @@ class SignalNotifier:
         token_override: Any = None,
         signing_secret_override: Any = None,
     ) -> Tuple[bool, str]:
-        """
-        Webhook delivery with auto-detected vendor dialect.
+        """Webhook delivery with auto-detected vendor dialect.
 
         URL hosts recognised automatically:
-          - 飞书/Lark   open.feishu.cn / open.larksuite.com / ...
-          - 钉钉机器人  oapi.dingtalk.com/robot/send
-          - 企微机器人  qyapi.weixin.qq.com/cgi-bin/webhook/send
+          - Feishu/Lark   open.feishu.cn / open.larksuite.com / ...
+          - DingTalk bot  oapi.dingtalk.com/robot/send
+          - WeCom bot  qyapi.weixin.qq.com/cgi-bin/webhook/send
           - Slack       hooks.slack.com/services/...
           - Generic     everything else (keeps QuantDinger's own schema)
 
@@ -834,10 +784,11 @@ class SignalNotifier:
         """
         if not url:
             return False, "missing_webhook_url"
-        if not (str(url).startswith("http://") or str(url).startswith("https://")):
-            return False, "invalid_webhook_url"
+        validated_url, validation_error = _validate_outbound_http_url(url)
+        if validation_error:
+            return False, validation_error
 
-        dialect = _detect_webhook_dialect(url)
+        dialect = _detect_webhook_dialect(validated_url)
         adapted_payload = _adapt_payload_for_dialect(dialect, payload)
 
         headers: Dict[str, str] = {
@@ -857,10 +808,7 @@ class SignalNotifier:
                 wh = None
         if isinstance(wh, dict):
             if dialect != 'generic':
-                logger.info(
-                    "webhook.headers_override.ignored_by_vendor dialect=%s keys=%s",
-                    dialect, list(wh.keys()),
-                )
+                logger.info("webhook.headers_override.ignored_by_vendor dialect=%s", dialect)
             for k, v in wh.items():
                 kk = str(k or "").strip()
                 if not kk:
@@ -880,7 +828,7 @@ class SignalNotifier:
         # the body (feishu). We accept failure here gracefully — if
         # the user provided a secret but the algorithm fails, we fail
         # loud rather than send unsigned.
-        post_url = url
+        post_url = validated_url
         post_body_bytes: Optional[bytes] = None
         if signing_secret and dialect == 'feishu':
             try:
@@ -891,12 +839,12 @@ class SignalNotifier:
                 signed['sign'] = sign
                 adapted_payload = signed
             except Exception as e:
-                return False, f"feishu_sign_failed:{e}"
+                return False, "feishu_sign_failed"
         elif signing_secret and dialect == 'dingtalk':
             try:
-                post_url = _dingtalk_signed_url(url, signing_secret)
+                post_url = _dingtalk_signed_url(validated_url, signing_secret)
             except Exception as e:
-                return False, f"dingtalk_sign_failed:{e}"
+                return False, "dingtalk_sign_failed"
         elif signing_secret and dialect == 'generic':
             # Original QuantDinger contract: body-bound HMAC-SHA256 hex
             # written to X-QD-Signature with X-QD-Timestamp. We send
@@ -911,13 +859,25 @@ class SignalNotifier:
                 headers["X-QD-Signature"] = sig
                 post_body_bytes = body
             except Exception as e:
-                return False, f"webhook_signing_failed:{e}"
+                return False, "webhook_signing_failed"
         # wecom/slack: no signing — secret embedded in URL already.
 
         def _post_once(timeout: float) -> requests.Response:
             if post_body_bytes is not None:
-                return requests.post(post_url, data=post_body_bytes, headers=headers, timeout=timeout)
-            return requests.post(post_url, json=adapted_payload, headers=headers, timeout=timeout)
+                return requests.post(
+                    post_url,
+                    data=post_body_bytes,
+                    headers=headers,
+                    timeout=timeout,
+                    allow_redirects=False,
+                )
+            return requests.post(
+                post_url,
+                json=adapted_payload,
+                headers=headers,
+                timeout=timeout,
+                allow_redirects=False,
+            )
 
         try:
             resp = _post_once(self.timeout_sec)
@@ -941,18 +901,51 @@ class SignalNotifier:
         except requests.exceptions.Timeout:
             logger.warning("webhook.timeout dialect=%s", dialect)
             return False, "timeout"
-        except requests.exceptions.ConnectionError as e:
-            logger.warning("webhook.connection_error dialect=%s err=%s", dialect, str(e)[:200])
-            return False, f"connection_error:{_shorten(str(e), 200)}"
-        except Exception as e:
-            logger.exception("webhook.error dialect=%s", dialect)
-            return False, str(e)
+        except requests.exceptions.ConnectionError:
+            logger.warning("webhook.connection_error dialect=%s", dialect)
+            return False, "connection_error"
+        except Exception:
+            logger.warning("webhook.error dialect=%s", dialect)
+            return False, "delivery_failed"
 
     def _notify_discord(self, *, url: str, payload: Dict[str, Any], fallback_text: str) -> Tuple[bool, str]:
         if not url:
             return False, "missing_discord_webhook_url"
-        if not (str(url).startswith("http://") or str(url).startswith("https://")):
+        validated_url, validation_error = _validate_outbound_http_url(
+            url,
+            allowed_hosts=("discord.com", "discordapp.com"),
+        )
+        if validation_error:
+            return False, validation_error
+        if not str(urlsplit(validated_url).path or "").startswith("/api/webhooks/"):
             return False, "invalid_discord_webhook_url"
+
+        if payload.get("event") == "qd.portfolio_daily":
+            return self._post_discord_embed(
+                url=validated_url,
+                embed={"title": payload["title"][:256], "description": payload["message"][:3800], "color": 0x3498DB},
+                fallback_text=fallback_text,
+            )
+
+        if payload.get("event") in {"qd.strategy.stopped", "qd.strategy.rebalance"}:
+            return self._post_discord_embed(
+                url=validated_url,
+                embed={"title": str(payload.get("title") or "")[:256],
+                       "description": _payload_text(payload)[:3800],
+                       "color": 0xE74C3C if payload["event"] == "qd.strategy.stopped" else 0x3498DB},
+                fallback_text=fallback_text,
+            )
+
+        if str((payload or {}).get("event") or "") == "qd.profile_test":
+            embed = {
+                "title": str((payload or {}).get("title") or email_messages()["test_title"]),
+                "description": str((payload or {}).get("message") or fallback_text or "Channel configured correctly.")[:3800],
+                "color": 0x22C55E,
+                "footer": {"text": email_messages()["test_note"]},
+            }
+            if (payload or {}).get("timestamp_iso"):
+                embed["timestamp"] = str((payload or {}).get("timestamp_iso") or "")
+            return self._post_discord_embed(url=validated_url, embed=embed, fallback_text=fallback_text)
 
         strategy = (payload or {}).get("strategy") or {}
         instrument = (payload or {}).get("instrument") or {}
@@ -967,28 +960,46 @@ class SignalNotifier:
         if action in ("close", "reduce"):
             color = 0xE74C3C
 
+        action_label = " ".join([
+            str(sig.get("action") or "").upper(),
+            str(sig.get("side") or "").upper(),
+        ]).strip() or "SIGNAL"
+        price_text = _fmt_float(order.get("ref_price") or 0.0, max_decimals=10)
+        stake_text = _fmt_float(order.get("stake_amount") or 0.0, max_decimals=12)
+
         embed: Dict[str, Any] = {
-            "title": "QuantDinger Signal",
+            "title": f"{email_messages()['signal_title']} | {str(instrument.get('symbol') or '-')}",
+            "description": f"**{action_label}**",
             "color": int(color),
             "fields": [
                 {"name": "Strategy", "value": f"{strategy.get('name') or ''} (#{int(strategy.get('id') or 0)})", "inline": True},
                 {"name": "Symbol", "value": str(instrument.get("symbol") or ""), "inline": True},
                 {"name": "Signal", "value": str(sig.get("type") or ""), "inline": False},
-                {"name": "Price", "value": str(float(order.get('ref_price') or 0.0)), "inline": True},
-                {"name": "Stake", "value": str(float(order.get('stake_amount') or 0.0)), "inline": True},
+                {"name": "Reference price", "value": price_text, "inline": True},
+                {"name": "Stake", "value": stake_text, "inline": True},
             ],
+            "footer": {"text": email_messages()["footer"]},
         }
         if payload.get("timestamp_iso"):
             embed["timestamp"] = str(payload.get("timestamp_iso") or "")
         if trace.get("pending_order_id"):
-            embed["footer"] = {"text": f"pending_order_id={int(trace.get('pending_order_id'))}"}
+            embed["footer"] = {"text": f"{email_messages()['footer']} | pending_order_id={int(trace.get('pending_order_id'))}"}
+        return self._post_discord_embed(url=validated_url, embed=embed, fallback_text=fallback_text)
+
+    def _post_discord_embed(self, *, url: str, embed: Dict[str, Any], fallback_text: str) -> Tuple[bool, str]:
         headers = {
             "Content-Type": "application/json",
             "User-Agent": "QuantDinger/1.0 (+https://www.quantdinger.com)",
         }
 
         def _post(payload_json: Dict[str, Any]) -> requests.Response:
-            return requests.post(url, json=payload_json, headers=headers, timeout=self.timeout_sec)
+            return requests.post(
+                url,
+                json=payload_json,
+                headers=headers,
+                timeout=self.timeout_sec,
+                allow_redirects=False,
+            )
 
         try:
             resp = _post({"content": "", "embeds": [embed]})
@@ -1019,10 +1030,10 @@ class SignalNotifier:
                 # If fallback also fails, return the original error (more useful than fallback sometimes).
             except Exception:
                 pass
-            return False, f"http_{resp.status_code}:{(resp.text or '')[:300]}"
-        except Exception as e:
-            logger.exception("discord.error")
-            return False, str(e)
+            return False, f"http_{resp.status_code}"
+        except Exception:
+            logger.warning("discord.error")
+            return False, "delivery_failed"
 
     def _notify_telegram(
         self,
@@ -1032,10 +1043,9 @@ class SignalNotifier:
         token_override: str = "",
         parse_mode: str = "",
     ) -> Tuple[bool, str]:
-        # 用户必须在个人中心配置自己的 telegram_bot_token
         token = (token_override or "").strip()
         if not token:
-            return False, "missing_telegram_bot_token (请在个人中心配置 Telegram Bot Token)"
+            return False, "missing_telegram_bot_token (Configure the Telegram bot token in your profile.)"
         if not chat_id:
             return False, "missing_telegram_chat_id"
         url = f"https://api.telegram.org/bot{token}/sendMessage"
@@ -1057,7 +1067,7 @@ class SignalNotifier:
             return False, f"http_{resp.status_code}:{(resp.text or '')[:300]}"
         except Exception as e:
             logger.exception("telegram.error")
-            return False, str(e)
+            return False, "delivery_failed"
 
     def _notify_email(self, *, to_email: str, subject: str, body_text: str, body_html: str = "") -> Tuple[bool, str]:
         if not to_email:
@@ -1103,7 +1113,7 @@ class SignalNotifier:
             return True, ""
         except Exception as e:
             logger.exception("email.error")
-            return False, str(e)
+            return False, "delivery_failed"
 
     def _notify_phone(self, *, to_phone: str, body: str) -> Tuple[bool, str]:
         # Optional provider: Twilio via REST (no extra dependency).
@@ -1120,7 +1130,7 @@ class SignalNotifier:
             return False, f"http_{resp.status_code}:{(resp.text or '')[:300]}"
         except Exception as e:
             logger.exception("phone.error")
-            return False, str(e)
+            return False, "delivery_failed"
 
     def send_profile_test_notifications(
         self,
@@ -1134,17 +1144,14 @@ class SignalNotifier:
         Send a short test message to each selected channel (profile / notification settings).
         Used by POST /api/users/notification-settings/test.
         """
-        lang = (language or "en-US").strip().lower()
-        zh = lang.startswith("zh")
-        title = "QuantDinger 通知测试" if zh else "QuantDinger notification test"
-        plain = (
-            "这是一条来自 QuantDinger 个人中心「通知设置」的测试消息。若您收到本条消息，说明该渠道配置正确。"
-            if zh
-            else "This is a test message from QuantDinger profile notification settings. "
-            "If you received this, the channel is configured correctly."
+        messages = email_messages(language)
+        title = messages["test_title"]
+        plain = messages["test_body"]
+        html_body = render_test_email(language)
+        telegram_html = (
+            f"<b>{html.escape(title)}</b>\n\n{html.escape(plain)}"
+            f"\n\n<i>{html.escape(messages['test_note'])}</i>"
         )
-        html_body = f"<p>{html.escape(plain)}</p>"
-        telegram_html = f"<b>{html.escape(title)}</b>\n\n{html.escape(plain)}"
 
         now = int(time.time())
         iso = datetime.now(timezone.utc).isoformat()
@@ -1152,6 +1159,8 @@ class SignalNotifier:
             {
                 "event": "qd.profile_test",
                 "version": 1,
+                "title": title,
+                "message": plain,
                 "timestamp": now,
                 "timestamp_iso": iso,
                 "strategy": {"id": 0, "name": "Profile Test"},
@@ -1243,7 +1252,7 @@ class SignalNotifier:
                 else:
                     ok, err = False, f"unsupported_channel:{c}"
             except Exception as e:
-                ok, err = False, str(e)
+                ok, err = False, "delivery_failed"
             results[c] = {"ok": bool(ok), "error": (err or "")}
 
         return results

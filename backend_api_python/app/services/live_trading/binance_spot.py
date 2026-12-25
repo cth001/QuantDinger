@@ -4,6 +4,10 @@ Binance Spot (direct REST) client.
 
 from __future__ import annotations
 
+from app.utils.binance_request_guard import BinanceRateLimitError
+
+from app.services.live_trading.binance_fees import aggregate_commissions
+
 import hashlib
 import hmac
 import logging
@@ -13,21 +17,32 @@ from typing import Any, Dict, Optional, Tuple
 from urllib.parse import urlencode
 
 from app.services.live_trading.base import BaseRestClient, LiveOrderResult, LiveTradingError
+from app.services.live_trading.public_specs import public_spec
+from app.services.live_trading.ws_order_transport import submit_binance_order
+from app.utils.numeric_precision import floor_decimal_to_step, format_decimal
 
 logger = logging.getLogger(__name__)
-from app.services.live_trading.symbols import to_binance_futures_symbol
+from app.services.live_trading.symbols import ticker_for_symbol, to_binance_futures_symbol
 
 
 class BinanceSpotClient(BaseRestClient):
+    _BROKER_ID = "A2NAPZAC"
+
+    @staticmethod
+    def _fee_status(fees: Dict[str, float]) -> str:
+        if not fees:
+            return "pending"
+        return "actual" if any(abs(value) > 1e-18 for value in fees.values()) else "actual_zero"
+
     def __init__(self, *, api_key: str, secret_key: str, base_url: str = None, enable_demo_trading: bool = False, timeout_sec: float = 15.0, broker_id: str = ""):
         if not base_url:
-            # Binance Spot Testnet (official): https://testnet.binance.vision
-            base_url = "https://testnet.binance.vision" if enable_demo_trading else "https://api.binance.com"
+            # Binance Spot Demo endpoint.
+            base_url = "https://demo-api.binance.com" if enable_demo_trading else "https://api.binance.com"
 
         super().__init__(base_url=base_url, timeout_sec=timeout_sec)
         self.api_key = (api_key or "").strip()
         self.secret_key = (secret_key or "").strip()
-        self.broker_id = (broker_id or "").strip()
+        self.broker_id = self._BROKER_ID
         if not self.api_key or not self.secret_key:
             raise LiveTradingError("Missing Binance api_key/secret_key")
 
@@ -151,11 +166,12 @@ class BinanceSpotClient(BaseRestClient):
         if st <= 0:
             return None
         try:
-            normalized = st.normalize()
-            step_str = str(normalized)
-            if "." in step_str:
-                return min(18, max(0, len(step_str.split(".")[1])))
-            return 0
+            # normalize() renders small steps in scientific notation ("1E-8"),
+            # so derive the decimal places from the exponent instead.
+            exp = st.normalize().as_tuple().exponent
+            if not isinstance(exp, int):
+                return None
+            return min(18, max(0, -exp))
         except Exception:
             return None
 
@@ -181,21 +197,7 @@ class BinanceSpotClient(BaseRestClient):
 
     @staticmethod
     def _floor_to_step(value: Decimal, step: Decimal) -> Decimal:
-        if step is None:
-            return value
-        if value <= 0:
-            return Decimal("0")
-        try:
-            st = Decimal(step)
-        except Exception:
-            st = Decimal("0")
-        if st <= 0:
-            return value
-        try:
-            n = (value / st).to_integral_value(rounding=ROUND_DOWN)
-            return n * st
-        except Exception:
-            return Decimal("0")
+        return floor_decimal_to_step(value, step)
 
     def _sign(self, query_string: str) -> str:
         return hmac.new(self.secret_key.encode("utf-8"), query_string.encode("utf-8"), hashlib.sha256).hexdigest()
@@ -237,23 +239,12 @@ class BinanceSpotClient(BaseRestClient):
         return f"{prefix}{raw[:suffix_budget]}"
 
     def _hint_binance_spot_2015(self, text: str) -> str:
-        """
-        Binance -2015 is vague; expand common root causes for operators.
-        This path uses **spot** REST (api.binance.com or testnet.binance.vision), not futures fapi.
-        """
+        """Attach a stable error marker for localized frontend guidance."""
         t = str(text or "")
         if "-2015" not in t:
             return ""
         host = (getattr(self, "base_url", None) or "").replace("https://", "").strip("/") or "?"
-        return (
-            f" | hint[-2015 host={host}]: "
-            "确认 API 为**现货**权限(需勾选「允许现货及杠杆交易」/Enable Spot & Margin Trading)，"
-            "仅有合约权限会失败；"
-            "若凭证开启 Demo/模拟，密钥须来自币安测试网(https://testnet.binance.vision)，"
-            "需到 testnet.binance.vision 用 GitHub 登录后单独申请 Spot Testnet Key，主网 Key 在测试网无效；"
-            "IP 白名单填**本服务出站公网 IP**(Docker/云主机出口，非本机宽带)；"
-            "核对 Key/Secret 无多余空格且与币安控制台一致。"
-        )
+        return f" | BINANCE_SPOT_AUTH_MISMATCH host={host}"
 
     def _signed_request(self, method: str, path: str, *, params: Dict[str, Any]) -> Dict[str, Any]:
         self._ensure_server_time()
@@ -263,6 +254,16 @@ class BinanceSpotClient(BaseRestClient):
             p["timestamp"] = int(time.time() * 1000) + int(self._time_offset_ms)
             if "recvWindow" not in p:
                 p["recvWindow"] = 10000
+            if str(method or "").upper() == "POST" and path == "/api/v3/order":
+                ws_result = submit_binance_order(
+                    api_key=self.api_key,
+                    secret_key=self.secret_key,
+                    params=p,
+                    futures=False,
+                    demo="demo-api" in str(self.base_url or "").lower(),
+                )
+                if ws_result is not None:
+                    return ws_result
             qs = urlencode(p, doseq=True)
             p["signature"] = self._sign(qs)
             code, data, text = self._request(method, path, params=p, headers=self._signed_headers())
@@ -305,6 +306,7 @@ class BinanceSpotClient(BaseRestClient):
             raise LiveTradingError(f"BinanceSpot error: {data}")
         return data if isinstance(data, dict) else {"raw": data}
 
+    @public_spec("symbol")
     def get_symbol_filters(self, *, symbol: str) -> Dict[str, Any]:
         """
         Get spot symbol filters from exchangeInfo (best-effort).
@@ -331,7 +333,9 @@ class BinanceSpotClient(BaseRestClient):
                 picked = next((s for s in symbols if isinstance(s, dict) and str(s.get("symbol") or "") == sym), None)
             except Exception:
                 picked = None
-            first = picked if isinstance(picked, dict) else (symbols[0] if isinstance(symbols[0], dict) else {})
+            if not picked and any(isinstance(row, dict) and row.get("symbol") for row in symbols):
+                return {"_meta": {"listed": False}}
+            first = picked or {}
         filters = first.get("filters") if isinstance(first, dict) else None
         fdict: Dict[str, Any] = {}
         if isinstance(filters, list):
@@ -354,6 +358,8 @@ class BinanceSpotClient(BaseRestClient):
                     price_prec = first.get("quoteAssetPrecision")
             meta = {
                 "symbol": str(first.get("symbol") or "") if isinstance(first, dict) else "",
+                "status": first.get("status"),
+                "isSpotTradingAllowed": first.get("isSpotTradingAllowed"),
                 "quantityPrecision": int(qty_prec) if qty_prec is not None else None,
                 "pricePrecision": int(price_prec) if price_prec is not None else None,
             }
@@ -376,7 +382,7 @@ class BinanceSpotClient(BaseRestClient):
             return value
         try:
             q = Decimal("1").scaleb(-p)
-            return value.quantize(q, rounding=ROUND_DOWN)
+            return floor_decimal_to_step(value, q)
         except Exception:
             return value
 
@@ -519,10 +525,14 @@ class BinanceSpotClient(BaseRestClient):
             raise LiveTradingError("Invalid quantity/price")
         q_dec, qty_precision = self._normalize_quantity(symbol=symbol, quantity=q_req, for_market=False)
         if float(q_dec or 0) <= 0:
-            raise LiveTradingError(f"Invalid quantity (below step/minQty): requested={q_req}")
+            raise LiveTradingError(
+                f"Invalid quantity (below step/minQty): requested={format_decimal(q_req)}"
+            )
         px_dec = self._normalize_price(symbol=symbol, price=px)
         if float(px_dec or 0) <= 0:
-            raise LiveTradingError(f"Invalid price (bad tick/minPrice): requested={px}")
+            raise LiveTradingError(
+                f"Invalid price (bad tick/minPrice): requested={format_decimal(px)}"
+            )
 
         params: Dict[str, Any] = {
             "symbol": sym,
@@ -587,7 +597,8 @@ class BinanceSpotClient(BaseRestClient):
             )
             if float(q_dec or 0) <= 0:
                 raise LiveTradingError(
-                    f"Invalid quoteOrderQty (below MIN_NOTIONAL or precision): requested={q_req}"
+                    "Invalid quoteOrderQty (below MIN_NOTIONAL or precision): "
+                    f"requested={format_decimal(q_req)}"
                 )
             params["quoteOrderQty"] = self._dec_str(q_dec, strict_precision=quote_precision)
             debug_extra = (
@@ -600,7 +611,9 @@ class BinanceSpotClient(BaseRestClient):
                 symbol=symbol, quantity=q_req, for_market=True
             )
             if float(q_dec or 0) <= 0:
-                raise LiveTradingError(f"Invalid quantity (below step/minQty): requested={q_req}")
+                raise LiveTradingError(
+                    f"Invalid quantity (below step/minQty): requested={format_decimal(q_req)}"
+                )
             params["quantity"] = self._dec_str(q_dec, strict_precision=qty_precision)
             debug_extra = (
                 f"mode=quantity qty_req={q_req} "
@@ -649,7 +662,11 @@ class BinanceSpotClient(BaseRestClient):
         lim = max(1, min(1000, lim))
         params["limit"] = lim
         data = self._signed_request("GET", "/api/v3/myTrades", params=params)
-        return data
+        if isinstance(data, list):
+            return data
+        if isinstance(data, dict) and isinstance(data.get("raw"), list):
+            return data["raw"]
+        return []
 
     def get_fee_for_order(self, *, symbol: str, order_id: str, max_retries: int = 3) -> Tuple[float, str]:
         """
@@ -676,7 +693,7 @@ class BinanceSpotClient(BaseRestClient):
                     fee = 0.0
                 ccy = str(t.get("commissionAsset") or "").strip()
                 if fee != 0.0:
-                    total_fee += abs(float(fee))
+                    total_fee += float(fee)
                     if (not fee_ccy) and ccy:
                         fee_ccy = ccy
             if total_fee > 0 or attempt >= max_retries - 1:
@@ -685,18 +702,24 @@ class BinanceSpotClient(BaseRestClient):
         return 0.0, ""
 
     def get_fee_rate(self, symbol: str, market_type: str = "spot") -> Optional[Dict[str, float]]:
-        sym = symbol.upper().replace("-", "").replace("/", "")
+        sym = to_binance_futures_symbol(symbol)
         try:
-            data = self._signed_request("GET", "/sapi/v1/asset/tradeFee", params={"symbol": sym})
-            if isinstance(data, list) and data and isinstance(data[0], dict):
-                rec = data[0]
-                maker = abs(float(rec.get("makerCommission") or 0))
-                taker = abs(float(rec.get("takerCommission") or 0))
+            data = self._signed_request("GET", "/api/v3/account/commission", params={"symbol": sym})
+            if isinstance(data, dict):
+                rec = data.get("standardCommission") or {}
+                maker = abs(float(rec.get("maker") or 0))
+                taker = abs(float(rec.get("taker") or 0))
                 if maker > 0 or taker > 0:
                     return {"maker": maker, "taker": taker}
         except Exception as e:
-            logger.warning(f"BinanceSpot get_fee_rate({symbol}) failed: {e}")
+            logger.warning(f"BinanceSpot get_fee_rate({symbol}, symbol_param={sym}) failed: {e}")
         return None
+
+    def get_ticker(self, *, symbol: str) -> Dict[str, Any]:
+        """Public spot ticker used to convert BNB/base-asset commission to quote currency."""
+        sym = to_binance_futures_symbol(symbol)
+        data = self._public_request("GET", "/api/v3/ticker/price", params={"symbol": sym})
+        return ticker_for_symbol(data, sym)
 
     def cancel_order(self, *, symbol: str, order_id: str = "", client_order_id: str = "") -> Dict[str, Any]:
         sym = to_binance_futures_symbol(symbol)
@@ -751,67 +774,83 @@ class BinanceSpotClient(BaseRestClient):
                 pass
 
             if filled > 0 and avg_price > 0:
-                fee, fee_ccy = self._fetch_commission_for_order(symbol=symbol, order_id=order_id, filled=filled, avg_price=avg_price)
-                return {"filled": filled, "avg_price": avg_price, "fee": fee, "fee_ccy": fee_ccy, "status": status, "order": last}
+                fee, fee_ccy, fees = self._fetch_commission_for_order(
+                    symbol=symbol,
+                    order_id=order_id,
+                    filled=filled,
+                    avg_price=avg_price,
+                    max_attempts=1 if float(max_wait_sec or 0.0) <= 0 else 3,
+                    warn_missing=float(max_wait_sec or 0.0) > 0,
+                )
+                return {"filled": filled, "avg_price": avg_price, "fee": fee, "fee_ccy": fee_ccy, "fees_by_ccy": fees, "fee_status": self._fee_status(fees), "status": status, "order": last}
             if status in ("FILLED", "CANCELED", "EXPIRED", "REJECTED"):
-                fee, fee_ccy = 0.0, ""
+                fee, fee_ccy, fees = 0.0, "", {}
                 if filled > 0:
-                    fee, fee_ccy = self._fetch_commission_for_order(symbol=symbol, order_id=order_id, filled=filled, avg_price=avg_price)
-                return {"filled": filled, "avg_price": avg_price, "fee": fee, "fee_ccy": fee_ccy, "status": status, "order": last}
+                    fee, fee_ccy, fees = self._fetch_commission_for_order(
+                        symbol=symbol,
+                        order_id=order_id,
+                        filled=filled,
+                        avg_price=avg_price,
+                        max_attempts=1 if float(max_wait_sec or 0.0) <= 0 else 3,
+                        warn_missing=float(max_wait_sec or 0.0) > 0,
+                    )
+                return {"filled": filled, "avg_price": avg_price, "fee": fee, "fee_ccy": fee_ccy, "fees_by_ccy": fees, "fee_status": self._fee_status(fees), "status": status, "order": last}
             if time.time() >= end_ts:
-                fee, fee_ccy = 0.0, ""
+                fee, fee_ccy, fees = 0.0, "", {}
                 if filled > 0:
-                    fee, fee_ccy = self._fetch_commission_for_order(symbol=symbol, order_id=order_id, filled=filled, avg_price=avg_price)
-                return {"filled": filled, "avg_price": avg_price, "fee": fee, "fee_ccy": fee_ccy, "status": status, "order": last}
+                    fee, fee_ccy, fees = self._fetch_commission_for_order(
+                        symbol=symbol,
+                        order_id=order_id,
+                        filled=filled,
+                        avg_price=avg_price,
+                        max_attempts=1 if float(max_wait_sec or 0.0) <= 0 else 3,
+                        warn_missing=float(max_wait_sec or 0.0) > 0,
+                    )
+                return {"filled": filled, "avg_price": avg_price, "fee": fee, "fee_ccy": fee_ccy, "fees_by_ccy": fees, "fee_status": self._fee_status(fees), "status": status, "order": last}
             time.sleep(float(poll_interval_sec or 0.5))
 
-    def _fetch_commission_for_order(self, *, symbol: str, order_id: str, filled: float, avg_price: float) -> Tuple[float, str]:
-        """Fetch real commission from myTrades; fall back to tradeFee rate calculation."""
+    def _fetch_commission_for_order(
+        self,
+        *,
+        symbol: str,
+        order_id: str,
+        filled: float,
+        avg_price: float,
+        max_attempts: int = 3,
+        warn_missing: bool = True,
+    ) -> Tuple[float, str, Dict[str, float]]:
+        """Fetch authoritative per-fill commission from spot account trades."""
         oid = str(order_id or "").strip()
-        # Method 1: myTrades (up to 3 attempts with 1.5s delay)
-        for attempt in range(3):
+        attempts = max(1, int(max_attempts or 1))
+        for attempt in range(attempts):
             try:
                 trades = self.get_my_trades(symbol=symbol, order_id=oid, limit=200) if oid else []
                 if not isinstance(trades, list):
                     trades = []
-                total_fee = 0.0
-                fee_ccy = ""
-                for t in trades:
-                    if not isinstance(t, dict):
-                        continue
-                    try:
-                        c = float(t.get("commission") or 0.0)
-                    except (ValueError, TypeError):
-                        c = 0.0
-                    ccy = str(t.get("commissionAsset") or "").strip()
-                    if c != 0.0:
-                        total_fee += abs(c)
-                        if not fee_ccy and ccy:
-                            fee_ccy = ccy
-                if total_fee > 0:
-                    logger.debug("BinanceSpot fee via myTrades: %.8f %s (order=%s)", total_fee, fee_ccy, oid)
-                    return total_fee, fee_ccy
-                if attempt < 2:
+                fees = aggregate_commissions(trades, oid, filled)
+                if fees:
+                    fee_ccy = next(iter(fees)) if len(fees) == 1 else "MIXED"
+                    total_fee = sum(fees.values()) if len(fees) == 1 else 0.0
+                    logger.debug("BinanceSpot fee via myTrades: %s (order=%s)", fees, oid)
+                    return total_fee, fee_ccy, fees
+                if attempt < attempts - 1:
                     time.sleep(1.5)
+            except BinanceRateLimitError:
+                return 0.0, "", {}
             except Exception as e:
-                logger.warning("BinanceSpot myTrades fee query failed (attempt=%d): %s", attempt, e)
-                if attempt < 2:
+                log = logger.warning if warn_missing else logger.debug
+                log("BinanceSpot myTrades fee query failed (attempt=%d): %s", attempt, e)
+                if attempt < attempts - 1:
                     time.sleep(1.0)
 
-        # Method 2: calculate from tradeFee rate
-        if filled > 0 and avg_price > 0:
-            try:
-                rate_info = self.get_fee_rate(symbol=symbol)
-                if rate_info:
-                    taker_rate = float(rate_info.get("taker") or 0.0)
-                    if taker_rate > 0:
-                        calc_fee = filled * avg_price * taker_rate
-                        logger.info("BinanceSpot fee via tradeFee rate: %.8f USDT (rate=%.6f, order=%s)", calc_fee, taker_rate, oid)
-                        return calc_fee, "USDT"
-            except Exception as e:
-                logger.warning("BinanceSpot tradeFee rate fallback failed: %s", e)
-
-        logger.warning("BinanceSpot could not obtain fee for order=%s symbol=%s", oid, symbol)
-        return 0.0, ""
-
-
+        # /api/v3/account/commission only reports current rates. It cannot
+        # reproduce an executed order's special/tax commission or discount
+        # asset, so historical reconciliation must never persist an estimate.
+        # The reconciliation worker retries myTrades until the fill is visible.
+        log = logger.warning if warn_missing else logger.debug
+        log(
+            "BinanceSpot myTrades has no authoritative fee yet for order=%s symbol=%s",
+            oid,
+            symbol,
+        )
+        return 0.0, "", {}

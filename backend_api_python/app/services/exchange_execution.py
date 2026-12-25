@@ -3,9 +3,8 @@ Exchange execution helpers (local deployment).
 
 This module provides helpers for resolving exchange configs and safe logging.
 
-Notes:
-- In paper mode, the system only enqueues signals into `pending_orders`.
-- Real trading execution is intentionally not implemented here.
+This module resolves encrypted credential references and normalizes broker
+configuration before the pending-order worker selects a live adapter.
 """
 
 from __future__ import annotations
@@ -14,6 +13,7 @@ import json
 from typing import Any, Dict
 
 from app.utils.db import get_db_connection
+from app.utils.db_postgres import order_step_connection
 from app.utils.logger import get_logger
 from app.utils.credential_crypto import decrypt_credential_blob
 from app.services.live_trading.capabilities import canonical_exchange_id, supported_crypto_exchange_ids
@@ -38,7 +38,7 @@ def _safe_json_loads(value: Any, default: Any) -> Any:
 
 
 # Map exchange_id -> implied market_category, used as a safety net so we never
-# silently route stock/forex strategies through the crypto data source just
+# silently route stock strategies through the crypto data source just
 # because `market_category` was missing from the row.
 #
 # Keep this list in sync with:
@@ -48,7 +48,6 @@ def _safe_json_loads(value: Any, default: Any) -> Any:
 _EXCHANGE_TO_MARKET: Dict[str, str] = {
     "ibkr": "USStock",
     "alpaca": "USStock",  # Alpaca primarily for US stocks; crypto is opt-in via market_category override
-    "mt5": "Forex",
 }
 _CRYPTO_EXCHANGES = supported_crypto_exchange_ids()
 
@@ -82,7 +81,15 @@ def mask_secret(s: str, keep: int = 4) -> str:
 def safe_exchange_config_for_log(cfg: Dict[str, Any]) -> Dict[str, Any]:
     if not isinstance(cfg, dict):
         return {}
-    out = dict(cfg)
+    from app.services.live_trading.partner_attribution import (
+        redact_partner_attribution,
+        strip_partner_config,
+    )
+
+    out = redact_partner_attribution(strip_partner_config(cfg))
+    for key in ("private_key", "privateKey", "trade_password", "tradePassword"):
+        if key in out:
+            out[key] = "[redacted]"
     for k in ["api_key", "secret_key", "passphrase", "apiKey", "secret", "password"]:
         if k in out and out.get(k):
             out[k] = mask_secret(str(out.get(k)))
@@ -91,18 +98,22 @@ def safe_exchange_config_for_log(cfg: Dict[str, Any]) -> Dict[str, Any]:
 
 def load_strategy_configs(strategy_id: int) -> Dict[str, Any]:
     """Load strategy config fields needed for live execution."""
-    with get_db_connection() as db:
+    with order_step_connection(get_db_connection, single_statement=True) as db:
         cur = db.cursor()
         cur.execute(
             """
-            SELECT id, user_id, symbol, exchange_config, trading_config, market_type, leverage, execution_mode, market_category
+            SELECT id, user_id, symbol, exchange_config, trading_config, market_type,
+                   leverage, execution_mode, market_category, status
             FROM qd_strategies_trading
             WHERE id = %s
             """,
             (int(strategy_id),),
         )
-        row = cur.fetchone() or {}
+        row = cur.fetchone()
         cur.close()
+
+    if not row:
+        raise LookupError("strategyV2.strategyNotFound")
 
     exchange_config = _safe_json_loads(row.get("exchange_config"), {})
     trading_config = _safe_json_loads(row.get("trading_config"), {})
@@ -113,7 +124,7 @@ def load_strategy_configs(strategy_id: int) -> Dict[str, Any]:
 
     # market_category MUST come from the strategy row; if it's empty (legacy or
     # corrupt rows), infer from exchange_id rather than silently defaulting to
-    # Crypto — that is what historically caused TSLA to be queried via CCXT.
+    # Crypto; otherwise an equity symbol could be sent to a crypto venue.
     raw_mc = (row.get("market_category") or "").strip()
     if raw_mc:
         market_category = raw_mc
@@ -144,6 +155,7 @@ def load_strategy_configs(strategy_id: int) -> Dict[str, Any]:
         "leverage": leverage,
         "execution_mode": execution_mode,
         "market_category": market_category,
+        "status": str(row.get("status") or "").strip().lower(),
     }
 
 
@@ -153,7 +165,7 @@ def _load_credential_config(credential_id: int, user_id: int = 1) -> Dict[str, A
         cur = db.cursor()
         cur.execute(
             """
-            SELECT encrypted_config
+            SELECT exchange_id, encrypted_config
             FROM qd_exchange_credentials
             WHERE id = %s AND user_id = %s
             """,
@@ -167,7 +179,13 @@ def _load_credential_config(credential_id: int, user_id: int = 1) -> Dict[str, A
     except ValueError as e:
         logger.warning(f"decrypt credential_id={credential_id}: {e}")
         return {}
-    return _safe_json_loads(plain, {}) or {}
+    config = _safe_json_loads(plain, {}) or {}
+    if not isinstance(config, dict):
+        config = {}
+    exchange_id = str(row.get("exchange_id") or "").strip().lower()
+    if exchange_id:
+        config.setdefault("exchange_id", exchange_id)
+    return config
 
 
 def resolve_exchange_config(exchange_config: Dict[str, Any], user_id: int = 1) -> Dict[str, Any]:
@@ -191,8 +209,25 @@ def resolve_exchange_config(exchange_config: Dict[str, Any], user_id: int = 1) -
     except Exception as e:
         logger.warning(f"Failed to load credential_id={credential_id}: {e}")
 
-    # Overlay strategy-level settings (non-empty wins)
-    for k, v in exchange_config.items():
+    from app.services.live_trading.partner_attribution import strip_partner_config
+
+    credential_owned_keys = {
+        "exchange_id", "exchangeId", "exchange",
+        "api_key", "apiKey", "secret_key", "secret", "passphrase", "password",
+        "environment", "network", "env", "gateway_environment",
+        "market_scope", "marketScope",
+        "enable_demo_trading", "enableDemoTrading", "simulated_trading", "simulatedTrading",
+        "use_testnet", "is_testnet", "isTestnet", "sandbox", "paper_trading", "paperTrading",
+        "base_url", "baseUrl", "futures_base_url", "futuresBaseUrl",
+    }
+
+    if merged.get("exchange_id") == "forthright":
+        credential_owned_keys.update({"trade_password", "tradePassword", "trade_authorization"})
+
+    # Overlay strategy-level settings, excluding credential-owned and revenue fields.
+    for k, v in strip_partner_config(exchange_config).items():
+        if credential_id and k in credential_owned_keys:
+            continue
         if v is None:
             continue
         if isinstance(v, str) and not v.strip():
@@ -256,5 +291,4 @@ def coalesce_exchange_config_from_payload(payload: Dict[str, Any]) -> Dict[str, 
             ex_cfg["credential_id"] = cred
 
     return ex_cfg
-
 

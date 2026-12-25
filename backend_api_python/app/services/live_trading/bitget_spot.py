@@ -1,39 +1,33 @@
-"""
-Bitget Spot (direct REST) client.
-
-Endpoints are aligned with hummingbot constants:
-- POST /api/v2/spot/trade/place-order
-- POST /api/v2/spot/trade/cancel-order
-- GET  /api/v2/spot/trade/orderInfo
-- GET  /api/v2/spot/trade/fills
-"""
+"""Bitget UTA V3 spot trading client."""
 
 from __future__ import annotations
 
 import base64
 import hashlib
 import hmac
-import json
 import logging
 import time
 from decimal import Decimal, ROUND_DOWN
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 from urllib.parse import urlencode
 
 from app.services.live_trading.base import BaseRestClient, LiveOrderResult, LiveTradingError
-from app.services.live_trading.symbols import to_bitget_um_symbol
+from app.services.live_trading.public_specs import public_spec
+from app.services.live_trading.symbols import ticker_for_symbol, to_bitget_um_symbol
+from app.services.live_trading.ws_order_transport import submit_bitget_order
+from app.utils.numeric_precision import floor_decimal_to_step, format_decimal
 
 logger = logging.getLogger(__name__)
 
 
 class BitgetSpotClient(BaseRestClient):
+    _CHANNEL_API_CODE = "qvz9x"
+
     _CHANNEL_API_CODE_ORDER_PATHS = {
-        "/api/v2/spot/trade/place-order",
-        "/api/v2/spot/trade/batch-orders",
-        "/api/v2/spot/trade/place-plan-order",
         "/api/v3/trade/place-order",
         "/api/v3/trade/place-batch",
         "/api/v3/trade/modify-order",
+        "/api/v3/trade/cancel-order",
     }
 
     def __init__(
@@ -44,14 +38,14 @@ class BitgetSpotClient(BaseRestClient):
         passphrase: str,
         base_url: str = "https://api.bitget.com",
         timeout_sec: float = 15.0,
-        channel_api_code: str = "qvz9x",
+        channel_api_code: str = "",
         simulated_trading: bool = False,
     ):
         super().__init__(base_url=base_url, timeout_sec=timeout_sec)
         self.api_key = (api_key or "").strip()
         self.secret_key = (secret_key or "").strip()
         self.passphrase = (passphrase or "").strip()
-        self.channel_api_code = (channel_api_code or "").strip()
+        self.channel_api_code = self._CHANNEL_API_CODE
         self.simulated_trading = bool(simulated_trading)
         if not self.api_key or not self.secret_key or not self.passphrase:
             raise LiveTradingError("Missing Bitget api_key/secret_key/passphrase")
@@ -70,40 +64,21 @@ class BitgetSpotClient(BaseRestClient):
 
     @staticmethod
     def _parse_fee_detail(raw_fd: Any) -> Tuple[Decimal, str]:
-        """Parse Bitget feeDetail (list, dict, or JSON string) into (abs_fee, ccy).
+        from app.services.live_trading.bitget_fees import fee_storage
+        return fee_storage(raw_fd, v3_positive_cost=True)
 
-        Sums ALL entries when feeDetail is a list.
-        """
-        if raw_fd is None:
-            return Decimal("0"), ""
-
-        if isinstance(raw_fd, str):
-            raw_fd = raw_fd.strip()
-            if not raw_fd or raw_fd in ("0", "null"):
-                return Decimal("0"), ""
-            try:
-                raw_fd = json.loads(raw_fd)
-            except (json.JSONDecodeError, ValueError):
-                return Decimal("0"), ""
-
-        entries: List[Dict[str, Any]] = []
-        if isinstance(raw_fd, list):
-            entries = [e for e in raw_fd if isinstance(e, dict)]
-        elif isinstance(raw_fd, dict):
-            entries = [raw_fd]
-
-        total_fee = Decimal("0")
-        ccy = ""
-        for entry in entries:
-            fv = entry.get("totalFee") or entry.get("totalDeductionFee") or entry.get("fee")
-            try:
-                fee = Decimal(str(fv))
-            except Exception:
-                fee = Decimal("0")
-            total_fee += abs(fee)
-            if not ccy:
-                ccy = str(entry.get("feeCoin") or entry.get("feeCcy") or "").strip()
-        return total_fee, ccy
+    def _post_place_order(self, body: Dict[str, Any]) -> Dict[str, Any]:
+        ws_result = submit_bitget_order(
+            api_key=self.api_key,
+            secret_key=self.secret_key,
+            passphrase=self.passphrase,
+            body=body,
+            simulated=self.simulated_trading,
+            api_code=self.channel_api_code,
+        )
+        if ws_result is not None:
+            return ws_result
+        return self._signed_request("POST", "/api/v3/trade/place-order", json_body=body)
 
     @staticmethod
     def _dec_str(d: Decimal, max_decimals: int = 18, strict_precision: Optional[int] = None) -> str:
@@ -181,21 +156,7 @@ class BitgetSpotClient(BaseRestClient):
 
     @staticmethod
     def _floor_to_step(value: Decimal, step: Decimal) -> Decimal:
-        if step is None:
-            return value
-        if value <= 0:
-            return Decimal("0")
-        try:
-            st = Decimal(step)
-        except Exception:
-            st = Decimal("0")
-        if st <= 0:
-            return value
-        try:
-            n = (value / st).to_integral_value(rounding=ROUND_DOWN)
-            return n * st
-        except Exception:
-            return Decimal("0")
+        return floor_decimal_to_step(value, step)
 
     def _sign(self, ts_ms: str, method: str, path: str, body: str) -> str:
         prehash = f"{ts_ms}{method.upper()}{path}{body}"
@@ -232,16 +193,18 @@ class BitgetSpotClient(BaseRestClient):
         body_str = self._json_dumps(json_body) if json_body is not None else ""
 
         qs = ""
+        request_params: Optional[Dict[str, str]] = None
         if params:
             norm = {str(k): "" if v is None else str(v) for k, v in dict(params).items()}
-            qs = urlencode(sorted(norm.items()), doseq=True)
+            request_params = dict(sorted(norm.items()))
+            qs = urlencode(list(request_params.items()), doseq=True)
         signed_path = f"{path}?{qs}" if qs else path
 
         sign = self._sign(ts_ms, method, signed_path, body_str)
         code, data, text = self._request(
             method,
             path,
-            params=params,
+            params=request_params,
             data=body_str if body_str else None,
             headers=self._headers(ts_ms, sign, path),
         )
@@ -263,11 +226,30 @@ class BitgetSpotClient(BaseRestClient):
                 raise LiveTradingError(f"BitgetSpot error: {data}")
         return data if isinstance(data, dict) else {"raw": data}
 
+    def get_fee_rate(self, symbol: str, market_type: str = "spot") -> Optional[Dict[str, float]]:
+        sym = to_bitget_um_symbol(symbol)
+        try:
+            raw = self._signed_request(
+                "GET",
+                "/api/v3/account/fee-rate",
+                params={"symbol": sym, "category": "SPOT"},
+            )
+            data = raw.get("data") if isinstance(raw, dict) else None
+            if isinstance(data, dict):
+                maker = abs(float(data.get("makerFeeRate") or 0))
+                taker = abs(float(data.get("takerFeeRate") or 0))
+                if maker > 0 or taker > 0:
+                    return {"maker": maker, "taker": taker}
+        except Exception as e:
+            logger.warning("Bitget UTA spot fee lookup failed for %s (%s): %s", symbol, sym, e)
+        return None
+
+    @public_spec("symbol")
     def get_symbol_meta(self, *, symbol: str) -> Dict[str, Any]:
         """
         Fetch spot symbol metadata (best-effort).
 
-        Endpoint (Bitget v2 spot): GET /api/v2/spot/public/symbols
+        Endpoint: GET /api/v3/market/instruments
         """
         sym = to_bitget_um_symbol(symbol)
         if not sym:
@@ -279,7 +261,11 @@ class BitgetSpotClient(BaseRestClient):
             if obj and (now - float(ts or 0.0)) <= float(self._sym_meta_cache_ttl_sec or 300.0):
                 return obj
 
-        raw = self._public_request("GET", "/api/v2/spot/public/symbols")
+        raw = self._public_request(
+            "GET",
+            "/api/v3/market/instruments",
+            params={"category": "SPOT", "symbol": sym},
+        )
         data = raw.get("data") if isinstance(raw, dict) else None
         items = data if isinstance(data, list) else []
         found: Dict[str, Any] = {}
@@ -325,10 +311,9 @@ class BitgetSpotClient(BaseRestClient):
         except Exception:
             meta = {}
 
-        # Bitget v2: ``quantityPrecision`` is decimal places (e.g. 6 for BTC), not a step multiplier.
         step = Decimal("0")
         size_precision = None
-        for key in ("quantityStep", "sizeStep", "minTradeIncrement"):
+        for key in ("quantityMultiplier", "quantityStep", "sizeStep", "minTradeIncrement"):
             raw = meta.get(key)
             if raw is not None and str(raw).strip() not in ("", "0"):
                 try:
@@ -347,7 +332,8 @@ class BitgetSpotClient(BaseRestClient):
             req = self._floor_to_step(req, step)
 
         mn = self._to_dec(
-            meta.get("minTradeAmount")
+            meta.get("minOrderQty")
+            or meta.get("minTradeAmount")
             or meta.get("minTradeNum")
             or meta.get("minQty")
             or meta.get("minSize")
@@ -358,7 +344,7 @@ class BitgetSpotClient(BaseRestClient):
         return (req, size_precision)
 
     def _normalize_quote_size(self, *, symbol: str, quote_size: float) -> Tuple[Decimal, Optional[int]]:
-        """Normalize USDT (quote) size for market BUY — Bitget ``size`` is quote coin amount."""
+        """Normalize the quote-denominated ``qty`` used by UTA market buys."""
         req = self._to_dec(quote_size)
         if req <= 0:
             return (Decimal("0"), None)
@@ -376,12 +362,49 @@ class BitgetSpotClient(BaseRestClient):
             req = self._floor_to_step(req, step)
 
         try:
-            min_usdt = self._to_dec(meta.get("minTradeUSDT") or meta.get("minTradeAmount") or "0")
+            min_usdt = self._to_dec(
+                meta.get("minOrderAmount")
+                or meta.get("minTradeUSDT")
+                or meta.get("minTradeAmount")
+                or "0"
+            )
         except Exception:
             min_usdt = Decimal("0")
         if min_usdt > 0 and req < min_usdt:
             return (Decimal("0"), quote_precision)
         return (req, quote_precision)
+
+    def _normalize_limit_price(self, *, symbol: str, price: float) -> Tuple[Decimal, Optional[int]]:
+        req = self._to_dec(price)
+        if req <= 0:
+            return (Decimal("0"), None)
+
+        meta: Dict[str, Any] = {}
+        try:
+            meta = self.get_symbol_meta(symbol=symbol) or {}
+        except Exception:
+            meta = {}
+
+        step = Decimal("0")
+        price_precision = None
+        for key in ("priceMultiplier", "priceStep", "tickSize", "priceTick", "minPriceIncrement"):
+            raw = meta.get(key)
+            if raw is not None and str(raw).strip() not in ("", "0"):
+                try:
+                    st = self._to_dec(raw)
+                except Exception:
+                    st = Decimal("0")
+                if st > 0:
+                    step = st
+                    break
+        if step <= 0:
+            step, price_precision = self._precision_to_step(
+                meta.get("pricePrecision") or meta.get("pricePlace") or meta.get("priceScale")
+            )
+
+        if step > 0:
+            req = self._floor_to_step(req, step)
+        return (req, price_precision)
 
     def place_limit_order(self, *, symbol: str, side: str, size: float, price: float, client_order_id: Optional[str] = None) -> LiveOrderResult:
         sym = to_bitget_um_symbol(symbol)
@@ -394,19 +417,27 @@ class BitgetSpotClient(BaseRestClient):
             raise LiveTradingError("Invalid size/price")
         sz_dec, sz_precision = self._normalize_base_size(symbol=symbol, base_size=req)
         if float(sz_dec or 0) <= 0:
-            raise LiveTradingError(f"Invalid size (below step/min): requested={req}")
+            raise LiveTradingError(
+                f"Invalid size (below step/min): requested={format_decimal(req)}"
+            )
+        px_dec, px_precision = self._normalize_limit_price(symbol=symbol, price=px)
+        if float(px_dec or 0) <= 0:
+            raise LiveTradingError(
+                f"Invalid price (below tick/min): requested={format_decimal(px)}"
+            )
 
         body: Dict[str, Any] = {
+            "category": "SPOT",
             "side": sd,
             "symbol": sym,
-            "size": self._dec_str(sz_dec, strict_precision=sz_precision),
+            "qty": self._dec_str(sz_dec, strict_precision=sz_precision),
             "orderType": "limit",
-            "force": "gtc",
-            "price": str(px),
+            "timeInForce": "gtc",
+            "price": self._dec_str(px_dec, strict_precision=px_precision),
         }
         if client_order_id:
             body["clientOid"] = str(client_order_id)
-        raw = self._signed_request("POST", "/api/v2/spot/trade/place-order", json_body=body)
+        raw = self._post_place_order(body)
         data = raw.get("data") if isinstance(raw, dict) else None
         order_id = str(data.get("orderId") or "") if isinstance(data, dict) else ""
         return LiveOrderResult(exchange_id="bitget", exchange_order_id=order_id, filled=0.0, avg_price=0.0, raw=raw)
@@ -427,52 +458,91 @@ class BitgetSpotClient(BaseRestClient):
         if sd == "sell":
             sz_dec, sz_precision = self._normalize_base_size(symbol=symbol, base_size=req)
             if float(sz_dec or 0) <= 0:
-                raise LiveTradingError(f"Invalid size (below step/min): requested={req}")
+                raise LiveTradingError(
+                    f"Invalid size (below step/min): requested={format_decimal(req)}"
+                )
             sz_str = self._dec_str(sz_dec, strict_precision=sz_precision)
         else:
             sz_dec, sz_precision = self._normalize_quote_size(symbol=symbol, quote_size=req)
             if float(sz_dec or 0) <= 0:
                 raise LiveTradingError(
-                    f"Invalid quote size (below minTradeUSDT/precision): requested={req}"
+                    "Invalid quote size (below minTradeUSDT/precision): "
+                    f"requested={format_decimal(req)}"
                 )
             sz_str = self._dec_str(sz_dec, strict_precision=sz_precision)
 
         body: Dict[str, Any] = {
+            "category": "SPOT",
             "side": sd,
             "symbol": sym,
-            "size": sz_str,
+            "qty": sz_str,
             "orderType": "market",
-            "force": "gtc",
         }
         if client_order_id:
             body["clientOid"] = str(client_order_id)
-        raw = self._signed_request("POST", "/api/v2/spot/trade/place-order", json_body=body)
+        raw = self._post_place_order(body)
         data = raw.get("data") if isinstance(raw, dict) else None
         order_id = str(data.get("orderId") or "") if isinstance(data, dict) else ""
         return LiveOrderResult(exchange_id="bitget", exchange_order_id=order_id, filled=0.0, avg_price=0.0, raw=raw)
 
-    def cancel_order(self, *, symbol: str, client_order_id: str) -> Dict[str, Any]:
+    def cancel_order(self, *, symbol: str, order_id: str = "", client_order_id: str = "") -> Dict[str, Any]:
         sym = to_bitget_um_symbol(symbol)
-        if not client_order_id:
-            raise LiveTradingError("BitgetSpot cancel_order requires client_order_id")
-        body = {"symbol": sym, "clientOid": str(client_order_id)}
-        return self._signed_request("POST", "/api/v2/spot/trade/cancel-order", json_body=body)
+        body = {"category": "SPOT", "symbol": sym}
+        if order_id:
+            body["orderId"] = str(order_id)
+        elif client_order_id:
+            body["clientOid"] = str(client_order_id)
+        else:
+            raise LiveTradingError("BitgetSpot cancel_order requires order_id or client_order_id")
+        return self._signed_request("POST", "/api/v3/trade/cancel-order", json_body=body)
 
     def get_order(self, *, symbol: str, order_id: str = "", client_order_id: str = "") -> Dict[str, Any]:
-        sym = to_bitget_um_symbol(symbol)
-        params: Dict[str, Any] = {"symbol": sym}
+        del symbol
+        params: Dict[str, Any] = {}
         if order_id:
             params["orderId"] = str(order_id)
         elif client_order_id:
             params["clientOid"] = str(client_order_id)
         else:
             raise LiveTradingError("BitgetSpot get_order requires order_id or client_order_id")
-        return self._signed_request("GET", "/api/v2/spot/trade/orderInfo", params=params)
+        raw = self._signed_request("GET", "/api/v3/trade/order-info", params=params)
+        data = raw.get("data") if isinstance(raw, dict) else None
+        if isinstance(data, dict):
+            row = dict(data)
+            row.setdefault("baseVolume", row.get("cumExecQty"))
+            row.setdefault("quoteVolume", row.get("cumExecValue"))
+            row.setdefault("priceAvg", row.get("avgPrice"))
+            row.setdefault("status", row.get("orderStatus"))
+            return {**raw, "data": row}
+        return raw
 
     def get_fills(self, *, symbol: str, order_id: str) -> Dict[str, Any]:
-        sym = to_bitget_um_symbol(symbol)
-        params: Dict[str, Any] = {"symbol": sym, "orderId": str(order_id)}
-        return self._signed_request("GET", "/api/v2/spot/trade/fills", params=params)
+        del symbol
+        params: Dict[str, Any] = {"category": "SPOT", "orderId": str(order_id)}
+        rows = []
+        for _ in range(10):
+            raw = self._signed_request("GET", "/api/v3/trade/fills", params={**params, 'limit': 100})
+            data = raw.get('data') or {}
+            page = data.get('list') if isinstance(data, dict) else []
+            normalized = []
+            for item in page or []:
+                if not isinstance(item, dict):
+                    continue
+                row = dict(item)
+                row.setdefault("size", row.get("execQty"))
+                row.setdefault("priceAvg", row.get("execPrice"))
+                row.setdefault("tradeId", row.get("execId"))
+                row.setdefault("cTime", row.get("createdTime"))
+                normalized.append(row)
+            page = normalized
+            rows.extend(page)
+            if len(page) < 100:
+                return {**raw, 'data': rows}
+            cursor = str(data.get('cursor') or page[-1].get('tradeId') or '')
+            if not cursor or cursor == params.get('cursor'):
+                break
+            params['cursor'] = cursor
+        raise LiveTradingError('strategyRuntime.fillSnapshotNotReady')
 
     def wait_for_fill(
         self,
@@ -484,6 +554,9 @@ class BitgetSpotClient(BaseRestClient):
         poll_interval_sec: float = 0.5,
     ) -> Dict[str, Any]:
         end_ts = time.time() + float(max_wait_sec or 0.0)
+        from app.services.live_trading.fee_quote import symbol_currencies
+
+        base_currency, quote_currency = symbol_currencies(symbol)
         last_order: Dict[str, Any] = {}
         last_fills: Dict[str, Any] = {}
         state = ""
@@ -507,6 +580,7 @@ class BitgetSpotClient(BaseRestClient):
                 total_quote = 0.0
                 total_fee = 0.0
                 fee_ccy = ""
+                fees_by_ccy: Dict[str, float] = {}
                 if isinstance(fills, list):
                     for f in fills:
                         try:
@@ -515,39 +589,45 @@ class BitgetSpotClient(BaseRestClient):
                             if sz > 0 and px > 0:
                                 total_base += sz
                                 total_quote += sz * px
-                            fee_v = f.get("fee")
-                            if fee_v is None:
-                                fee_v = f.get("fillFee")
-                            if fee_v is None:
-                                fee_v = f.get("tradeFee")
-                            ccy = str(f.get("feeCoin") or f.get("feeCcy") or f.get("fillFeeCoin") or f.get("fillFeeCcy") or "").strip()
-                            # Bitget V2: fee is inside feeDetail (list/dict/JSON string)
-                            if fee_v is None or str(fee_v).strip() in ("", "0", "0.0"):
-                                fd_fee, fd_ccy = self._parse_fee_detail(f.get("feeDetail"))
-                                if fd_fee > 0:
-                                    fee = float(fd_fee)
-                                    if not ccy and fd_ccy:
-                                        ccy = fd_ccy
-                                else:
-                                    try:
-                                        fee = float(fee_v or 0.0)
-                                    except Exception:
-                                        fee = 0.0
-                            else:
-                                try:
-                                    fee = float(fee_v or 0.0)
-                                except Exception:
-                                    fee = 0.0
-                            if fee != 0.0:
-                                total_fee += abs(float(fee))
-                                if (not fee_ccy) and ccy:
-                                    fee_ccy = ccy
+                            from app.services.live_trading.bitget_fees import fee_breakdown
+                            received_currency = (
+                                base_currency
+                                if str(f.get("side") or "").strip().lower() == "buy"
+                                else quote_currency
+                            )
+                            native = fee_breakdown(
+                                f.get("feeDetail"),
+                                received_currency=received_currency,
+                                v3_positive_cost=True,
+                            )
+                            if not native and f.get("fee") is not None:
+                                native = fee_breakdown(
+                                    {"fee": f["fee"], "feeCoin": f.get("feeCoin") or f.get("feeCcy")},
+                                    v3_positive_cost=True,
+                                )
+                            for currency, amount in native.items():
+                                fees_by_ccy[currency] = fees_by_ccy.get(currency, 0.0) + amount
+                            total_fee = sum(fees_by_ccy.values()) if len(fees_by_ccy) == 1 else 0
+                            fee_ccy = next(iter(fees_by_ccy)) if len(fees_by_ccy) == 1 else "MIXED" if fees_by_ccy else ""
+
                         except Exception:
                             continue
                 if total_base > 0 and total_quote > 0:
-                    if total_fee <= 0 and not timed_out:
+                    if not fees_by_ccy and not timed_out:
                         time.sleep(float(poll_interval_sec or 0.5))
                         continue
+                    if not state:
+                        try:
+                            last_order = self.get_order(
+                                symbol=symbol,
+                                order_id=str(order_id or ""),
+                                client_order_id=str(client_order_id or ""),
+                            )
+                            row = _spot_order_row(last_order)
+                            if row:
+                                state = str(row.get("status") or row.get("state") or "")
+                        except Exception:
+                            pass
                     logger.debug(
                         "Bitget Spot fill result: filled=%.8f avg=%.8f fee=%.8f %s (order=%s)",
                         total_base, total_quote / total_base, total_fee, fee_ccy, order_id,
@@ -557,6 +637,7 @@ class BitgetSpotClient(BaseRestClient):
                         "avg_price": total_quote / total_base,
                         "fee": float(total_fee),
                         "fee_ccy": str(fee_ccy or ""),
+                        "fees_by_ccy": fees_by_ccy,
                         "state": state,
                         "order": last_order,
                         "fills": last_fills,
@@ -579,7 +660,7 @@ class BitgetSpotClient(BaseRestClient):
                 fee = 0.0
                 fee_ccy = ""
                 try:
-                    filled = float(row.get("baseVolume") or row.get("filledQty") or row.get("dealSize") or row.get("size") or 0.0)
+                    filled = float(row.get("baseVolume") or row.get("filledQty") or row.get("dealSize") or 0.0)
                 except Exception:
                     filled = 0.0
                 try:
@@ -587,26 +668,41 @@ class BitgetSpotClient(BaseRestClient):
                     if filled > 0 and quote_amt > 0:
                         avg_price = quote_amt / filled
                     else:
-                        avg_price = float(row.get("priceAvg") or row.get("price") or 0.0)
+                        avg_price = float(row.get("priceAvg") or 0.0)
                 except Exception:
                     avg_price = 0.0
                 try:
-                    fee = abs(float(row.get("fee") or row.get("fillFee") or 0.0))
+                    fee = -float(row.get("fee") or row.get("fillFee") or 0.0)
                     fee_ccy = str(row.get("feeCoin") or row.get("feeCcy") or "").strip()
                 except Exception:
                     pass
-                if fee <= 0 and isinstance(row, dict):
+                if fee == 0 and isinstance(row, dict):
                     fd_fee, fd_ccy = self._parse_fee_detail(row.get("feeDetail"))
-                    if fd_fee > 0:
+                    if fd_ccy:
                         fee = float(fd_fee)
                         if not fee_ccy and fd_ccy:
                             fee_ccy = fd_ccy
                         logger.debug("Bitget Spot timeout fallback fee via feeDetail: %.8f %s", fee, fee_ccy)
+                from app.services.live_trading.bitget_fees import fee_breakdown
+                from app.services.live_trading.fee_quote import symbol_currencies
+                base, quote = symbol_currencies(symbol)
+                native_fees = fee_breakdown(
+                    row.get('feeDetail'),
+                    received_currency=base if row.get('side') == 'buy' else quote,
+                    v3_positive_cost=True,
+                )
+                if not native_fees and fee_ccy:
+                    native_fees = {fee_ccy.upper(): fee}
+                if len(native_fees) == 1:
+                    fee_ccy, fee = next(iter(native_fees.items()))
+                elif native_fees:
+                    fee_ccy, fee = 'MIXED', 0
                 return {
                     "filled": filled,
                     "avg_price": avg_price,
                     "fee": fee,
                     "fee_ccy": fee_ccy,
+                    "fees_by_ccy": native_fees,
                     "state": state,
                     "order": last_order,
                     "fills": last_fills,
@@ -617,18 +713,31 @@ class BitgetSpotClient(BaseRestClient):
         """
         Spot assets/balances.
 
-        Endpoint: GET /api/v2/spot/account/assets
+        Endpoint: GET /api/v3/account/assets
         """
-        return self._signed_request("GET", "/api/v2/spot/account/assets")
+        raw = self._signed_request("GET", "/api/v3/account/assets")
+        data = raw.get("data") if isinstance(raw, dict) else None
+        if isinstance(data, dict) and isinstance(data.get("assets"), list):
+            if not data["assets"]:
+                settings = self._signed_request("GET", "/api/v3/account/settings")
+                settings_data = settings.get("data") if isinstance(settings, dict) else None
+                account_mode = str(
+                    settings_data.get("accountMode") if isinstance(settings_data, dict) else ""
+                ).strip().lower()
+                if account_mode in ("hybrid", "switching", "upgrading"):
+                    raise LiveTradingError("BITGET_UTA_HYBRID_BALANCE_UNAVAILABLE")
+            result = {**raw, "data": data["assets"]}
+            if "accountEquity" in data:
+                result["accountEquity"] = data["accountEquity"]
+            return result
+        return raw
 
     def get_ticker(self, *, symbol: str) -> Dict[str, Any]:
         sym = to_bitget_um_symbol(symbol)
-        raw = self._public_request("GET", "/api/v2/spot/market/tickers", params={"symbol": sym})
+        raw = self._public_request(
+            "GET",
+            "/api/v3/market/tickers",
+            params={"category": "SPOT", "symbol": sym},
+        )
         data = raw.get("data") if isinstance(raw, dict) else None
-        if isinstance(data, list) and data and isinstance(data[0], dict):
-            return data[0]
-        if isinstance(data, dict):
-            return data
-        return {}
-
-
+        return ticker_for_symbol(data, sym)

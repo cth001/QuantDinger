@@ -14,16 +14,17 @@ try:
 except Exception:
     pass
 
-# Load local .env early so config classes can read from os.environ.
-# This keeps local deployment simple: edit one file and run.
+# Load the unified .env early so config classes can read from os.environ.
 try:
     from dotenv import load_dotenv
     this_dir = os.path.dirname(os.path.abspath(__file__))
-    # Primary: backend_api_python/.env (same dir as run.py)
-    load_dotenv(os.path.join(this_dir, ".env"), override=False)
-    # Fallback: repo-root/.env (one level up) for users who place .env at workspace root.
-    parent_dir = os.path.dirname(this_dir)
-    load_dotenv(os.path.join(parent_dir, ".env"), override=False)
+    if os.environ.get("QUANTDINGER_ENV_FILE"):
+        env_path = os.environ["QUANTDINGER_ENV_FILE"]
+    elif os.path.basename(this_dir) == "backend_api_python":
+        env_path = os.path.join(os.path.dirname(this_dir), ".env")
+    else:
+        env_path = os.path.join(this_dir, ".env")
+    load_dotenv(env_path, override=False)
 except Exception:
     # python-dotenv is optional; environment variables can still be provided by the OS.
     pass
@@ -102,21 +103,15 @@ app = create_app()
 
 
 def main():
-    """启动应用"""
+    """Start the application."""
     # Keep startup messages ASCII-only and short.
     print("QuantDinger Python API v2.2.2")
     
     # ========== Critical Security Check for SECRET_KEY ==========
-    # In production (DEBUG=False), the SECRET_KEY MUST NOT use the default example value.
-    # This prevents attackers from forging JWT tokens with admin privileges.
-    default_secret = "quantdinger-secret-key-change-me"
-    current_secret = Config.SECRET_KEY
-    if not Config.DEBUG and current_secret == default_secret:
-        import secrets as _secrets
-        new_key = _secrets.token_hex(32)
-        os.environ["SECRET_KEY"] = new_key
-        print("[AUTO] SECRET_KEY was default; generated random key for this session.")
-        print("[TIP]  Set a persistent SECRET_KEY in backend_api_python/.env for production.")
+    # Config.SECRET_KEY fails closed when the key is missing, public, or too
+    # short.  Keep this explicit access here so the development-server path
+    # has the same startup guard as gunicorn and the application factory.
+    Config.SECRET_KEY
     
     print(f"Service starting at: http://{Config.HOST}:{Config.PORT}")
     

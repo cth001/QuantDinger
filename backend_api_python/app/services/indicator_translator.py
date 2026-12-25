@@ -1,34 +1,9 @@
-"""
-Indicator Translator - 指标多语言翻译服务
+"""Translate indicator names and descriptions for the marketplace.
 
-设计目标
-========
-解决「指标市场里来自全球作者的 name/description 语言混杂、用户看不懂」的问题。
-做法：作者点发布时，调用 LLM 把 name + description 同时翻译成全部支持语言，
-将结果写到 qd_indicator_codes.name_i18n / description_i18n (JSONB 字典)，
-读取接口按 Accept-Language 取对应键即可。
-
-支持的语言列表来源
-==================
-QuantDinger-Vue-src/src/locales/lang/ 下的所有 .js — 10 种：
-zh-CN, en-US, zh-TW, ar-SA, de-DE, fr-FR, ja-JP, ko-KR, th-TH, vi-VN。
-
-容错策略
-========
-LLM 调用本身是网络密集且偶尔会失败的：
-1. 任何步骤抛异常时，本模块永远 *不会* 让上游 save_indicator 失败 ——
-   只在日志里 warn，并把 name_i18n/description_i18n 留为 None；
-   下游接口会自动 fallback 到原始 name/description。
-2. 如果 LLM 返回的 JSON 缺某些语言，沿用已有 / 留空（仍可 fallback）。
-3. 原始语言对应键直接写入用户原文，不再过 LLM，避免 LLM 译回原文丢失味道。
-4. 翻译是 "best-effort"：即使所有语言都翻译失败，只要 source_language 设置正确，
-   接口仍然能展示原文（只是非原生用户体验下降，不会 5xx）。
-
-性能考虑
-========
-- 同步阻塞：save_indicator 等待翻译完成再返回。一次 LLM 调用约 2-5s，
-  对作者发布操作来说在可接受范围。如果以后 P99 拖太长，可改成后台 worker。
-- 单次调用：一次 prompt 让 LLM 输出所有目标语言的 JSON，比 10 次单独调用快得多。
+Publishing queues one request for all target languages on the AI worker.
+Store translations by locale in name_i18n and description_i18n, keeping
+the original text for its source language. Missing translations fall back
+to the original fields without blocking publication.
 """
 from __future__ import annotations
 
@@ -42,8 +17,6 @@ from app.utils.logger import get_logger
 logger = get_logger(__name__)
 
 
-# 项目当前支持的全部 UI 语言（与 locales/lang/*.js 一一对应）。
-# 如果未来加新语言，在这里加一行即可，翻译会自动覆盖。
 SUPPORTED_LANGUAGES: Dict[str, str] = {
     'zh-CN': 'Simplified Chinese',
     'zh-TW': 'Traditional Chinese',
@@ -58,24 +31,13 @@ SUPPORTED_LANGUAGES: Dict[str, str] = {
 }
 
 
-# ASCII / 拉丁 字符占比阈值。用来粗判原文是中文还是英文。
-# 实际只用于「无 source_language 传入」的兜底，正式流程会让前端把当前 UI 语言
-# 作为 source_language 传上来，更准确。
 _ASCII_RATIO_FOR_LATIN = 0.85
 
 
 def detect_source_language(text: str, fallback: str = 'en-US') -> str:
-    """根据文本字符分布做一个粗糙的语言检测，仅用于兜底。
+    """Estimate the source locale from the script when the caller omits it.
 
-    精确语言检测建议在前端按用户 UI 语言决定后传给后端，本函数只在前端没传时
-    避免空值。常见场景：
-      - 中文比例 > 30%  → zh-CN
-      - 日文假名出现    → ja-JP
-      - 韩文音节出现    → ko-KR
-      - 阿拉伯字符出现  → ar-SA
-      - 泰文字符出现    → th-TH
-      - 越南组合元音    → vi-VN
-      - 其它 → fallback (默认 en-US)
+    Use the supplied fallback, normally en-US, for ambiguous input.
     """
     if not text:
         return fallback
@@ -96,10 +58,8 @@ def detect_source_language(text: str, fallback: str = 'en-US') -> str:
     return fallback
 
 
-# 单条 LLM prompt：要求模型一次返回 JSON，覆盖所有目标语言。
-# 我们把 name 和 description 一起翻译，节省一半往返；模型按字典嵌套结构输出。
 def _build_prompt(name: str, description: str, source_lang: str) -> Tuple[str, str]:
-    """组装 system + user prompt。"""
+    """Build the system and user messages for the translation request."""
     target_pairs = "\n".join(
         f"  - {code}: {label}"
         for code, label in SUPPORTED_LANGUAGES.items()
@@ -137,7 +97,7 @@ def _build_prompt(name: str, description: str, source_lang: str) -> Tuple[str, s
 
 
 def _coerce_str(val) -> str:
-    """LLM 偶尔输出 list / dict / None — 兜底转 str。"""
+    """Coerce unexpected model output, including lists, mappings and nulls, to text."""
     if val is None:
         return ''
     if isinstance(val, str):
@@ -153,30 +113,19 @@ def translate_indicator(
     description: str,
     source_language: Optional[str] = None,
 ) -> Tuple[Optional[Dict[str, str]], Optional[Dict[str, str]], str]:
-    """把指标 name / description 翻译成全部支持的语言。
+    """Translate the indicator name and description into supported locales.
 
-    Args:
-        name: 原始 name (允许任意语言)
-        description: 原始 description
-        source_language: 原始语言代码 (zh-CN / en-US / ...)。若为 None 或不在支持列表，
-                         自动用 ``detect_source_language`` 做粗判。
-
-    Returns:
-        (name_i18n, description_i18n, resolved_source_language)
-          - name_i18n / description_i18n: dict[lang_code -> translated_text]
-            翻译失败时返回 None（save_indicator 视作 NULL 入库，读取接口走 fallback）。
-          - resolved_source_language: 最终确定的原始语言代码（已做兜底）。
+    Return (name_i18n, description_i18n, resolved_source_language). Infer the
+    source language if necessary. Translation maps may be None on failure,
+    allowing readers to fall back to the original text.
     """
     src = source_language if source_language in SUPPORTED_LANGUAGES else None
     if not src:
-        # 用 description 优先做语言检测（一般比 name 更长 → 信号更强），
-        # 没有 description 才退到 name。
         src = detect_source_language(description or name, fallback='en-US')
 
     name = (name or '').strip()
     description = (description or '').strip()
 
-    # 没有可翻译的文本就直接返回，避免无意义的 LLM 调用。
     if not name and not description:
         return None, None, src
 
@@ -184,8 +133,6 @@ def translate_indicator(
         system_prompt, user_prompt = _build_prompt(name, description, src)
 
         llm = LLMService()
-        # 用最小 / 最经济的默认 provider。temperature 故意低一点，
-        # 我们要求是「准确翻译」不是「创意发挥」。
         result = llm.safe_call_llm(
             system_prompt=system_prompt,
             user_prompt=user_prompt,
@@ -202,8 +149,6 @@ def translate_indicator(
             )
             return None, None, src
 
-        # 归一化：只保留我们支持的语言键，其他丢弃；缺失的语言保留原文（如果是源语言）
-        # 或英文（如果 LLM 没生成）。
         name_i18n: Dict[str, str] = {}
         desc_i18n: Dict[str, str] = {}
 
@@ -211,8 +156,6 @@ def translate_indicator(
             n_val = _coerce_str((raw_name or {}).get(code))
             d_val = _coerce_str((raw_desc or {}).get(code))
 
-            # 源语言一律使用用户原文，避免 LLM 把中文译成另一种「中性中文」、
-            # 把英文译成更书面的英文等导致原文风味丢失。
             if code == src:
                 if name:        n_val = name
                 if description: d_val = description
@@ -222,7 +165,6 @@ def translate_indicator(
             if d_val:
                 desc_i18n[code] = d_val
 
-        # 至少要有源语言键。一个键都没有就不写库。
         if src not in name_i18n and src not in desc_i18n:
             logger.warning(
                 "translate_indicator: no entry for source language %s after coercion",
@@ -243,25 +185,14 @@ def pick_localized(
     accept_lang: str,
     source_lang: Optional[str] = None,
 ) -> str:
-    """根据请求语言选最合适的字段。
+    """Choose a translation from a locale map or JSON string.
 
-    优先级：
-      1. accept_lang 精确匹配 i18n_payload
-      2. accept_lang 的主语言（zh-* → 任意 zh-*）模糊匹配
-      3. en-US (universal fallback)
-      4. source_lang 原始语言
-      5. 原始 raw_text
-
-    Args:
-        raw_text: indicators 表里原始 name 或 description 字段
-        i18n_payload: name_i18n 或 description_i18n (dict 或 JSON str 或 None)
-        accept_lang: 当前请求语言代码，例如 'zh-CN'
-        source_lang: 原始语言代码
+    Try the exact request locale, its language family, en-US, the source
+    language and finally the original text.
     """
     if not i18n_payload:
         return raw_text or ''
 
-    # JSONB 在驱动里通常已经被反序列化为 dict，但为防万一，做兼容。
     if isinstance(i18n_payload, str):
         try:
             i18n_payload = json.loads(i18n_payload)
@@ -271,12 +202,10 @@ def pick_localized(
     if not isinstance(i18n_payload, dict):
         return raw_text or ''
 
-    # 精确命中
     val = i18n_payload.get(accept_lang)
     if val:
         return val
 
-    # 主语言模糊匹配 (例如 accept_lang='zh-HK' 时可命中 'zh-CN' 或 'zh-TW')
     if accept_lang and '-' in accept_lang:
         prefix = accept_lang.split('-')[0].lower() + '-'
         for k, v in i18n_payload.items():
@@ -287,9 +216,7 @@ def pick_localized(
     if 'en-US' in i18n_payload and i18n_payload['en-US']:
         return i18n_payload['en-US']
 
-    # 源语言（用户上传时的原文）
     if source_lang and source_lang in i18n_payload and i18n_payload[source_lang]:
         return i18n_payload[source_lang]
 
-    # 最后兜底：原始字段
     return raw_text or ''

@@ -1,7 +1,4 @@
-"""
-外汇数据源
-三级降级: Twelve Data → Tiingo → yfinance
-"""
+"""Foreign exchange quotes and bars from Twelve Data, Tiingo and yfinance."""
 from typing import Dict, List, Any, Optional
 from datetime import datetime, timedelta
 import os
@@ -18,7 +15,7 @@ logger = get_logger(__name__)
 
 
 def normalize_forex_pair_symbol(symbol: str) -> str:
-    """EUR/USD、XAU/USD、XAU-USD -> EURUSD、XAUUSD，供 Tiingo SYMBOL_MAP 与内部缓存键一致。"""
+    """Normalize EUR/USD and XAU-USD to EURUSD and XAUUSD for Tiingo and cache keys."""
     if not symbol:
         return symbol
     s = str(symbol).strip().upper().replace(" ", "").replace("-", "")
@@ -32,7 +29,6 @@ def normalize_forex_pair_symbol(symbol: str) -> str:
     return aliases.get(s, s)
 
 
-# 全局缓存
 _forex_cache: Dict[str, Dict[str, Any]] = {}
 _forex_cache_lock = threading.Lock()
 _FOREX_CACHE_TTL = 60
@@ -109,7 +105,7 @@ def _td_request(url: str, params: dict, timeout: int = 20) -> Optional[dict]:
 
 
 class ForexDataSource(BaseDataSource):
-    """外汇数据源 — Twelve Data (primary) + Tiingo (fallback)"""
+    """Fetch currency pairs with provider fallback."""
 
     name = "Forex/TwelveData+Tiingo"
 
@@ -134,10 +130,7 @@ class ForexDataSource(BaseDataSource):
             logger.warning("Neither Twelve Data nor Tiingo API key configured; FX data will be limited")
     
     def get_ticker(self, symbol: str) -> Dict[str, Any]:
-        """
-        获取外汇实时报价
-        Priority: Twelve Data → Tiingo → yfinance
-        """
+        """Fetch the latest FX quote from Twelve Data, Tiingo or yfinance."""
         symbol = normalize_forex_pair_symbol(symbol)
         cache_key = f"ticker_{symbol}"
         with _forex_cache_lock:
@@ -197,7 +190,6 @@ class ForexDataSource(BaseDataSource):
 
         cache_key = f"ticker_{symbol}"
         try:
-            # 解析 symbol
             tiingo_symbol = self.SYMBOL_MAP.get(symbol)
             if not tiingo_symbol:
                 tiingo_symbol = symbol.lower()
@@ -210,7 +202,6 @@ class ForexDataSource(BaseDataSource):
                 'token': api_key
             }
             
-            # 重试逻辑：处理 429 速率限制
             for attempt in range(3):
                 response = requests.get(url, params=params, timeout=TiingoConfig.TIMEOUT)
                 if response.status_code == 429:
@@ -223,7 +214,6 @@ class ForexDataSource(BaseDataSource):
             if response.status_code == 429:
                 logger.warning("Tiingo rate limit exceeded for ticker request")
                 logger.info("Note: Tiingo 1-minute forex data requires a paid subscription")
-                # 返回缓存数据（如果有的话，即使已过期）
                 with _forex_cache_lock:
                     if cache_key in _forex_cache:
                         logger.info(f"Returning stale cache for {symbol} due to rate limit")
@@ -240,19 +230,16 @@ class ForexDataSource(BaseDataSource):
                 ask = float(item.get('askPrice', 0) or 0)
                 mid = float(item.get('midPrice', 0) or 0)
                 
-                # 如果没有 midPrice，计算中间价
                 if not mid and bid and ask:
                     mid = (bid + ask) / 2
                 
                 last_price = mid or bid or ask
                 
-                # 获取前一天收盘价来计算涨跌（需要额外请求日线数据）
                 prev_close = 0
                 change = 0
                 change_pct = 0
                 
                 try:
-                    # 获取昨日收盘价
                     yesterday = (datetime.now() - timedelta(days=2)).strftime('%Y-%m-%d')
                     today = datetime.now().strftime('%Y-%m-%d')
                     price_url = f"{self.base_url}/fx/{tiingo_symbol}/prices"
@@ -271,7 +258,7 @@ class ForexDataSource(BaseDataSource):
                                 change = last_price - prev_close
                                 change_pct = (change / prev_close) * 100
                 except Exception:
-                    pass  # 涨跌计算失败不影响主要功能
+                    pass  # A missing percentage change does not invalidate the quote.
                 
                 return {
                     'last': round(last_price, 5),
@@ -315,7 +302,7 @@ class ForexDataSource(BaseDataSource):
             return None
 
     def _get_timeframe_seconds(self, timeframe: str) -> int:
-        """获取时间周期对应的秒数"""
+        """Return the duration of a bar in seconds."""
         return TIMEFRAME_SECONDS.get(timeframe, 86400)
     
     def get_kline(
@@ -326,10 +313,7 @@ class ForexDataSource(BaseDataSource):
         before_time: Optional[int] = None,
         after_time: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
-        """
-        获取外汇K线数据
-        Priority: Twelve Data → Tiingo → yfinance
-        """
+        """Fetch FX bars from Twelve Data, Tiingo or yfinance."""
         symbol = normalize_forex_pair_symbol(symbol)
         for fetcher in (
             self._get_kline_twelvedata,
@@ -407,65 +391,48 @@ class ForexDataSource(BaseDataSource):
             return []
             
         try:
-            # 1. 解析 Symbol
             tiingo_symbol = self.SYMBOL_MAP.get(symbol)
             if not tiingo_symbol:
-                # 尝试智能转换: EURUSD -> eurusd
                 tiingo_symbol = symbol.lower()
 
-            # 2. 解析 Resolution (resampleFreq)
             resample_freq = self.TIMEFRAME_MAP.get(timeframe)
             
-            # 特殊处理：1W/1M 需要用日线聚合
             aggregate_to_weekly = (timeframe == '1W')
             aggregate_to_monthly = (timeframe == '1M')
-            original_limit = limit  # 保存原始请求数量
+            original_limit = limit
             
             if aggregate_to_weekly or aggregate_to_monthly:
-                # 用日线数据聚合
                 resample_freq = '1day'
-                # 限制周线/月线的最大请求数量（Tiingo 免费 API 有数据量限制）
-                # 周线最多请求 100 周 = 700 天 ≈ 2年
-                # 月线最多请求 36 月 = 1080 天 ≈ 3年
                 max_limit = 100 if aggregate_to_weekly else 36
                 original_limit = min(original_limit, max_limit)
-                # 需要更多日线数据来聚合（周线需要7天，月线需要30天）
                 limit = original_limit * (7 if aggregate_to_weekly else 30)
             
             if not resample_freq:
                 logger.warning(f"Tiingo does not support timeframe: {timeframe}")
                 return []
             
-            # 1分钟数据需要付费订阅提示
             if timeframe == '1m':
                 logger.info(f"Note: Tiingo 1-minute forex data requires a paid subscription")
             
-            # 3. 计算时间范围
             if before_time:
                 end_dt = datetime.fromtimestamp(before_time)
             else:
                 end_dt = datetime.now()
             
-            # 根据周期和数量计算开始时间
-            # 注意：聚合模式下使用日线秒数计算
             if aggregate_to_weekly or aggregate_to_monthly:
-                tf_seconds = 86400  # 日线秒数
+                tf_seconds = 86400
             else:
                 tf_seconds = self._get_timeframe_seconds(timeframe)
-            # 多取一些缓冲时间（1.5倍，外汇周末不交易）
             start_dt = end_dt - timedelta(seconds=limit * tf_seconds * 1.5)
             
-            # Tiingo 免费 API 最多支持约 5 年数据，限制最大时间范围
-            max_days = 365 * 3  # 最多 3 年
+            max_days = 365 * 3  # Limit the request to three years.
             if (end_dt - start_dt).days > max_days:
                 start_dt = end_dt - timedelta(days=max_days)
                 logger.info(f"Tiingo: Limited date range to {max_days} days")
             
-            # 格式化日期为 YYYY-MM-DD (Tiingo 支持该格式)
             start_date_str = start_dt.strftime('%Y-%m-%d')
             end_date_str = end_dt.strftime('%Y-%m-%d')
             
-            # 4. API 请求（带重试逻辑）
             # URL: https://api.tiingo.com/tiingo/fx/{ticker}/prices
             url = f"{self.base_url}/fx/{tiingo_symbol}/prices"
             
@@ -479,9 +446,8 @@ class ForexDataSource(BaseDataSource):
             
             # logger.info(f"Tiingo Request: {url} params={params}")
             
-            # 重试逻辑：处理 429 速率限制
             max_retries = 3
-            retry_delay = 2  # 秒
+            retry_delay = 2
             response = None
             
             for attempt in range(max_retries):
@@ -489,13 +455,12 @@ class ForexDataSource(BaseDataSource):
                     response = requests.get(url, params=params, timeout=TiingoConfig.TIMEOUT)
                     
                     if response.status_code == 429:
-                        # 速率限制，等待后重试
                         wait_time = retry_delay * (attempt + 1)
                         logger.warning(f"Tiingo rate limit (429), waiting {wait_time}s before retry ({attempt + 1}/{max_retries})")
                         time.sleep(wait_time)
                         continue
                     
-                    break  # 成功或其他错误，退出重试循环
+                    break
                     
                 except requests.exceptions.Timeout:
                     if attempt < max_retries - 1:
@@ -519,7 +484,6 @@ class ForexDataSource(BaseDataSource):
             response.raise_for_status()
             data = response.json()
             
-            # 5. 处理响应
             # Tiingo returns a list of dicts:
             # [
             #   {
@@ -540,15 +504,12 @@ class ForexDataSource(BaseDataSource):
                 
             klines = []
             for item in data:
-                # 解析时间: "2023-01-01T00:00:00.000Z"
                 dt_str = item.get('date')
-                # Tiingo 返回的是 UTC 时间 ISO 格式，需要正确处理时区
-                # 将 UTC 时间转换为本地时间戳
                 if dt_str.endswith('Z'):
-                    dt_str = dt_str[:-1] + '+00:00'  # 替换 Z 为 +00:00 表示 UTC
+                    dt_str = dt_str[:-1] + '+00:00'
                 
                 dt = datetime.fromisoformat(dt_str)
-                ts = int(dt.timestamp())  # 现在会正确处理 UTC 时区
+                ts = int(dt.timestamp())
                 
                 klines.append({
                     'time': ts,
@@ -556,13 +517,11 @@ class ForexDataSource(BaseDataSource):
                     'high': float(item.get('high')),
                     'low': float(item.get('low')),
                     'close': float(item.get('close')),
-                    'volume': 0.0 # Tiingo FX 通常没有 volume
+                    'volume': 0.0 # Tiingo FX quotes usually omit volume.
                 })
             
-            # 按时间排序
             klines.sort(key=lambda x: x['time'])
             
-            # 如果需要聚合到周线或月线
             if aggregate_to_weekly:
                 klines = self._aggregate_to_weekly(klines)
                 logger.debug(f"Aggregated {len(klines)} weekly candles from daily data")
@@ -570,11 +529,9 @@ class ForexDataSource(BaseDataSource):
                 klines = self._aggregate_to_monthly(klines)
                 logger.debug(f"Aggregated {len(klines)} monthly candles from daily data")
             
-            # 过滤到原始请求数量
             if len(klines) > original_limit:
                 klines = klines[-original_limit:]
             
-            # logger.info(f"获取到 {len(klines)} 条 Tiingo 外汇数据")
             return klines
             
         except requests.exceptions.RequestException as e:
@@ -585,7 +542,7 @@ class ForexDataSource(BaseDataSource):
             return []
     
     def _aggregate_to_weekly(self, daily_klines: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """将日线数据聚合为周线"""
+        """Aggregate daily bars into weekly bars."""
         if not daily_klines:
             return []
         
@@ -595,15 +552,12 @@ class ForexDataSource(BaseDataSource):
         
         for kline in daily_klines:
             dt = datetime.fromtimestamp(kline['time'])
-            # 获取该日期所在周的周一
             week_start = dt - timedelta(days=dt.weekday())
             week_key = week_start.strftime('%Y-%W')
             
             if week_key != current_week:
-                # 保存上一周的数据
                 if week_data:
                     weekly_klines.append(week_data)
-                # 开始新的一周
                 current_week = week_key
                 week_data = {
                     'time': int(week_start.timestamp()),
@@ -614,20 +568,18 @@ class ForexDataSource(BaseDataSource):
                     'volume': kline['volume']
                 }
             else:
-                # 更新本周数据
                 week_data['high'] = max(week_data['high'], kline['high'])
                 week_data['low'] = min(week_data['low'], kline['low'])
                 week_data['close'] = kline['close']
                 week_data['volume'] += kline['volume']
         
-        # 添加最后一周
         if week_data:
             weekly_klines.append(week_data)
         
         return weekly_klines
     
     def _aggregate_to_monthly(self, daily_klines: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """将日线数据聚合为月线"""
+        """Aggregate daily bars into monthly bars."""
         if not daily_klines:
             return []
         
@@ -640,10 +592,8 @@ class ForexDataSource(BaseDataSource):
             month_key = dt.strftime('%Y-%m')
             
             if month_key != current_month:
-                # 保存上个月的数据
                 if month_data:
                     monthly_klines.append(month_data)
-                # 开始新的一月
                 current_month = month_key
                 month_start = dt.replace(day=1, hour=0, minute=0, second=0)
                 month_data = {
@@ -655,13 +605,11 @@ class ForexDataSource(BaseDataSource):
                     'volume': kline['volume']
                 }
             else:
-                # 更新本月数据
                 month_data['high'] = max(month_data['high'], kline['high'])
                 month_data['low'] = min(month_data['low'], kline['low'])
                 month_data['close'] = kline['close']
                 month_data['volume'] += kline['volume']
         
-        # 添加最后一月
         if month_data:
             monthly_klines.append(month_data)
         

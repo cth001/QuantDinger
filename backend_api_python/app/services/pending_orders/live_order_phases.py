@@ -8,20 +8,18 @@ from __future__ import annotations
 
 from typing import Any, Dict
 
+from app.observability.trading import timed_submission
 from app.services.live_trading.base import LiveTradingError
 from app.services.live_trading.binance import BinanceFuturesClient
 from app.services.live_trading.binance_spot import BinanceSpotClient
 from app.services.live_trading.bitget import BitgetMixClient
 from app.services.live_trading.bitget_spot import BitgetSpotClient
 from app.services.live_trading.bybit import BybitClient
-from app.services.live_trading.coinbase_exchange import CoinbaseExchangeClient
-from app.services.live_trading.gate import GateSpotClient, GateUsdtFuturesClient
+from app.services.live_trading.gate import GateSpotClient, GateStockClient, GateUsdtFuturesClient
 from app.services.live_trading.htx import HtxClient
-from app.services.live_trading.kraken import KrakenClient
-from app.services.live_trading.kraken_futures import KrakenFuturesClient
 from app.services.live_trading.okx import OkxClient
 from app.services.live_trading.symbols import to_gate_currency_pair, to_okx_swap_inst_id
-from app.services.pending_orders.live_order_support import FillAccumulator
+from app.services.pending_orders.live_order_support import FillAccumulator, make_client_order_id
 
 
 def apply_fill_snapshot(fills: FillAccumulator, snapshot: Dict[str, Any]) -> None:
@@ -41,6 +39,22 @@ def maker_limit_price(*, ref_price: float, side: str, maker_offset: float) -> fl
     return limit_price * (1.0 + float(maker_offset or 0.0))
 
 
+def prepare_limit_phase(payload, phases, *, ref_price, side, maker_offset, exchange_id, strategy_id, order_id):
+    from app.services.live_trading.limit_price_safety import normalize_marketable_limit_price
+
+    price = float(payload.get("limit_price") or 0.0) or maker_limit_price(
+        ref_price=ref_price, side=side, maker_offset=maker_offset,
+    )
+    submitted = normalize_marketable_limit_price(side=side, limit_price=price, reference_price=ref_price)
+    if submitted != price:
+        phases["limit_price_safety"] = {
+            "requested_price": price, "reference_price": ref_price, "submitted_price": submitted,
+        }
+    client_id = make_client_order_id(exchange_id=exchange_id, strategy_id=strategy_id, order_id=order_id, phase="lmt")
+    return submitted, submitted != price, client_id
+
+
+@timed_submission
 def place_live_limit_order(
     *,
     client: Any,
@@ -56,6 +70,7 @@ def place_live_limit_order(
     exchange_config: Dict[str, Any],
     leverage: float,
     order_mode: str,
+    account_configured: bool = False,
 ) -> Any:
     if isinstance(client, BinanceFuturesClient):
         return client.place_limit_order(
@@ -77,7 +92,7 @@ def place_live_limit_order(
         )
     if isinstance(client, OkxClient):
         td_mode = str(payload.get("margin_mode") or payload.get("td_mode") or "cross")
-        if market_type == "swap":
+        if market_type == "swap" and not reduce_only and not account_configured:
             try:
                 client.set_leverage(inst_id=to_okx_swap_inst_id(str(symbol)), lever=leverage, mgn_mode=td_mode, pos_side=pos_side)
             except Exception:
@@ -104,7 +119,7 @@ def place_live_limit_order(
             or "cross"
         )
         try:
-            if market_type == "swap":
+            if market_type == "swap" and not reduce_only and not account_configured:
                 client.set_leverage(
                     symbol=str(symbol),
                     leverage=leverage,
@@ -140,27 +155,16 @@ def place_live_limit_order(
             pos_side=pos_side,
             client_order_id=client_order_id,
         )
-    if isinstance(client, CoinbaseExchangeClient):
+    if isinstance(client, GateStockClient):
         return client.place_limit_order(symbol=str(symbol), side=side, size=amount, price=price, client_order_id=client_order_id)
-    if isinstance(client, KrakenClient):
-        return client.place_limit_order(symbol=str(symbol), side=side, size=amount, price=price, client_order_id=client_order_id)
-    if isinstance(client, KrakenFuturesClient):
-        return client.place_limit_order(
-            symbol=str(symbol),
-            side=side,
-            size=amount,
-            price=price,
-            reduce_only=reduce_only,
-            post_only=(order_mode in ("maker", "maker_then_market", "limit_first", "limit")),
-            client_order_id=client_order_id,
-        )
     if isinstance(client, GateSpotClient):
         return client.place_limit_order(symbol=str(symbol), side=side, size=amount, price=price, client_order_id=client_order_id)
     if isinstance(client, GateUsdtFuturesClient):
-        try:
-            client.set_leverage(contract=to_gate_currency_pair(str(symbol)), leverage=leverage)
-        except Exception:
-            pass
+        if not reduce_only and not account_configured:
+            try:
+                client.set_leverage(contract=to_gate_currency_pair(str(symbol)), leverage=leverage)
+            except Exception:
+                pass
         return client.place_limit_order(
             symbol=str(symbol),
             side=side,
@@ -170,7 +174,7 @@ def place_live_limit_order(
             client_order_id=client_order_id,
         )
     if isinstance(client, HtxClient):
-        if market_type == "swap":
+        if market_type == "swap" and not reduce_only and not account_configured:
             try:
                 client.set_leverage(symbol=str(symbol), leverage=leverage)
             except Exception:
@@ -201,7 +205,7 @@ def wait_live_order_fill(
     wait_sec = float(max_wait_sec or 0.0)
     if phase == "market":
         wait_sec = 5.0 if isinstance(client, (BinanceFuturesClient, BinanceSpotClient)) else 12.0
-    elif isinstance(client, (BitgetMixClient, BitgetSpotClient, GateSpotClient, GateUsdtFuturesClient)):
+    elif phase == "limit" and isinstance(client, (BitgetMixClient, BitgetSpotClient, GateSpotClient, GateStockClient, GateUsdtFuturesClient)):
         wait_sec = max(wait_sec, 8.0)
 
     if isinstance(client, (BinanceFuturesClient, BinanceSpotClient)):
@@ -213,6 +217,7 @@ def wait_live_order_fill(
             cl_ord_id=client_order_id,
             market_type=market_type,
             max_wait_sec=wait_sec,
+            include_fees=phase == "reconcile",
         )
     if isinstance(client, BitgetMixClient):
         product_type = str(exchange_config.get("product_type") or exchange_config.get("productType") or "USDT-FUTURES")
@@ -221,14 +226,10 @@ def wait_live_order_fill(
         return client.wait_for_fill(symbol=str(symbol), order_id=order_id, client_order_id=client_order_id, max_wait_sec=wait_sec)
     if isinstance(client, BybitClient):
         return client.wait_for_fill(symbol=str(symbol), order_id=order_id, client_order_id=client_order_id, max_wait_sec=wait_sec)
-    if isinstance(client, CoinbaseExchangeClient):
-        return client.wait_for_fill(order_id=order_id, client_order_id=client_order_id, max_wait_sec=wait_sec)
-    if isinstance(client, KrakenClient):
-        return client.wait_for_fill(order_id=order_id, max_wait_sec=wait_sec)
-    if isinstance(client, KrakenFuturesClient):
-        return client.wait_for_fill(order_id=order_id, client_order_id=client_order_id, max_wait_sec=wait_sec)
+    if isinstance(client, GateStockClient):
+        return client.wait_for_fill(order_id=order_id, symbol=str(symbol), max_wait_sec=wait_sec)
     if isinstance(client, GateSpotClient):
-        return client.wait_for_fill(order_id=order_id, max_wait_sec=wait_sec)
+        return client.wait_for_fill(order_id=order_id, symbol=str(symbol), max_wait_sec=wait_sec)
     if isinstance(client, GateUsdtFuturesClient):
         return client.wait_for_fill(order_id=order_id, contract=to_gate_currency_pair(str(symbol)), max_wait_sec=wait_sec)
     if isinstance(client, HtxClient):
@@ -256,17 +257,13 @@ def cancel_live_limit_order(
         margin_coin = str(exchange_config.get("margin_coin") or exchange_config.get("marginCoin") or "USDT")
         return client.cancel_order(symbol=str(symbol), product_type=product_type, margin_coin=margin_coin, order_id=order_id, client_oid=client_order_id)
     if isinstance(client, BitgetSpotClient):
-        return client.cancel_order(symbol=str(symbol), client_order_id=client_order_id)
+        return client.cancel_order(symbol=str(symbol), order_id=order_id, client_order_id=client_order_id)
     if isinstance(client, BybitClient):
         return client.cancel_order(symbol=str(symbol), order_id=order_id, client_order_id=client_order_id)
-    if isinstance(client, CoinbaseExchangeClient):
-        return client.cancel_order(order_id=order_id, client_order_id=client_order_id)
-    if isinstance(client, KrakenClient):
-        return client.cancel_order(order_id=order_id)
-    if isinstance(client, KrakenFuturesClient):
-        return client.cancel_order(order_id=order_id, client_order_id=client_order_id)
+    if isinstance(client, GateStockClient):
+        return client.cancel_order(order_id=order_id, symbol=str(symbol))
     if isinstance(client, GateSpotClient):
-        return client.cancel_order(order_id=order_id)
+        return client.cancel_order(order_id=order_id, symbol=str(symbol))
     if isinstance(client, GateUsdtFuturesClient):
         return client.cancel_order(order_id=order_id)
     if isinstance(client, HtxClient):
@@ -305,6 +302,7 @@ def apply_okx_tail_guard(
     return remaining
 
 
+@timed_submission
 def place_live_market_order(
     *,
     client: Any,
@@ -321,6 +319,7 @@ def place_live_market_order(
     ref_price: float,
     spot_quote_amt: float,
     spot_market_buy_uses_quote: bool,
+    account_configured: bool = False,
 ) -> Any:
     if isinstance(client, BinanceFuturesClient):
         return client.place_market_order(
@@ -330,6 +329,7 @@ def place_live_market_order(
             reduce_only=reduce_only,
             position_side=pos_side,
             client_order_id=client_order_id,
+            **({"reference_price": ref_price} if ref_price > 0 and not reduce_only else {}),
         )
     if isinstance(client, BinanceSpotClient):
         return client.place_market_order(
@@ -340,7 +340,7 @@ def place_live_market_order(
         )
     if isinstance(client, OkxClient):
         td_mode = str(payload.get("margin_mode") or payload.get("td_mode") or "cross")
-        if market_type == "swap":
+        if market_type == "swap" and not reduce_only and not account_configured:
             try:
                 client.set_leverage(inst_id=to_okx_swap_inst_id(str(symbol)), lever=leverage, mgn_mode=td_mode, pos_side=pos_side)
             except Exception:
@@ -366,7 +366,7 @@ def place_live_market_order(
             or "cross"
         )
         try:
-            if market_type == "swap":
+            if market_type == "swap" and not reduce_only and not account_configured:
                 client.set_leverage(
                     symbol=str(symbol),
                     leverage=leverage,
@@ -388,11 +388,6 @@ def place_live_market_order(
             client_order_id=client_order_id,
             hold_side=pos_side or ("long" if side == "buy" else "short"),
         )
-    if isinstance(client, BitgetSpotClient):
-        mkt_size = spot_quote_amt if (side == "buy" and spot_market_buy_uses_quote and spot_quote_amt > 0) else amount
-        if side == "buy" and mkt_size <= 0 and ref_price > 0:
-            mkt_size = amount * ref_price
-        return client.place_market_order(symbol=str(symbol), side=side, size=mkt_size, client_order_id=client_order_id)
     if isinstance(client, BybitClient):
         return client.place_market_order(
             symbol=str(symbol),
@@ -402,22 +397,22 @@ def place_live_market_order(
             pos_side=pos_side,
             client_order_id=client_order_id,
         )
-    if isinstance(client, CoinbaseExchangeClient):
+    if isinstance(client, GateStockClient):
         return client.place_market_order(symbol=str(symbol), side=side, size=amount, client_order_id=client_order_id)
-    if isinstance(client, KrakenClient):
-        return client.place_market_order(symbol=str(symbol), side=side, size=amount, client_order_id=client_order_id)
-    if isinstance(client, KrakenFuturesClient):
-        return client.place_market_order(symbol=str(symbol), side=side, size=amount, reduce_only=reduce_only, client_order_id=client_order_id)
-    if isinstance(client, GateSpotClient):
-        mkt_size = spot_quote_amt if (side == "buy" and spot_market_buy_uses_quote and spot_quote_amt > 0) else amount
-        if side == "buy" and mkt_size <= 0 and ref_price > 0:
-            mkt_size = amount * ref_price
+    if isinstance(client, (BitgetSpotClient, GateSpotClient)):
+        mkt_size = amount
+        if side == "buy":
+            # Both venues interpret a market buy size as quote currency.
+            mkt_size = spot_quote_amt if spot_market_buy_uses_quote else amount * ref_price
+            if not (0 < mkt_size < float("inf")):
+                raise LiveTradingError("quickTrade.errorHints.sizingUnavailable")
         return client.place_market_order(symbol=str(symbol), side=side, size=mkt_size, client_order_id=client_order_id)
     if isinstance(client, GateUsdtFuturesClient):
-        try:
-            client.set_leverage(contract=to_gate_currency_pair(str(symbol)), leverage=leverage)
-        except Exception:
-            pass
+        if not reduce_only and not account_configured:
+            try:
+                client.set_leverage(contract=to_gate_currency_pair(str(symbol)), leverage=leverage)
+            except Exception:
+                pass
         return client.place_market_order(
             symbol=str(symbol),
             side=side,
@@ -426,7 +421,7 @@ def place_live_market_order(
             client_order_id=client_order_id,
         )
     if isinstance(client, HtxClient):
-        if market_type == "swap":
+        if market_type == "swap" and not reduce_only and not account_configured:
             try:
                 client.set_leverage(symbol=str(symbol), leverage=leverage)
             except Exception:

@@ -1,150 +1,68 @@
-# QuantDinger i18n 工具
+# Repository Scripts
 
-补齐 `QuantDinger-Vue-src/src/locales/lang/*.js` 多语言文件缺失 key 的工具链。
+These scripts are backend and repository maintenance helpers. Frontend build and
+i18n tooling belongs in the separate `QuantDinger-Vue` repository.
 
-## 当前缺失情况
+The end-user installers live at the repository root:
 
-以 `zh-CN` 为基准(4240 keys):
+| Script | Purpose |
+| --- | --- |
+| [Desktop launcher](../docs/deployment/DESKTOP_LAUNCHER.md) | Double-click entry points and cold backups for local Docker Desktop installs. Run `python /path/to/scripts/launcher/package.py` from the desired output directory. The only optional argument is the literal `assets/launcher` for the website checkout. |
+| `../install.sh` | Interactive Linux/macOS one-command installer. |
+| `../install.ps1` | Interactive Windows PowerShell one-command installer. |
 
-| 语言      | 现存 keys | 缺失 | 备注 |
-| --------- | --------- | ---- | ---- |
-| zh-CN     | 4240      | 0    | 基准 |
-| en-US     | 4426      | 72   | 几乎完整(另有 258 个基准里没有的 key) |
-| zh-TW     | 3741      | 500  | |
-| ar-SA / de-DE / fr-FR / ja-JP / ko-KR / th-TH | ~2030 | ~2530 | |
-| vi-VN     | 1759      | 2558 | 最残 |
+| Script | Purpose | Status |
+| --- | --- | --- |
+| `generate-secret-key.ps1` | Generate a secure `SECRET_KEY` and update the unified `.env` on Windows. | Keep |
+| `generate-secret-key.sh` | Generate a secure `SECRET_KEY` and update the unified `.env` on macOS/Linux. | Keep |
+| `bootstrap_env.py` | Create or safely upgrade `.env`, generate missing credentials, and preserve existing database access. | Keep |
+| `sync_env.py` | Add missing keys from `.env.example` without overwriting existing values. | Keep |
+| `bump_version.py` | Update the repo-root `VERSION` and `backend_api_python/VERSION` fallback files. | Keep |
+| [`contribute.py`](../docs/llm-guides/README.md) | Print a contribution guide and run task-specific checks on request. | Keep |
+| `check_docs.py` | Validate documentation structure, links, assets, and README translation alignment. | Keep |
+| `check_mojibake.py` | Detect common text-encoding corruption in tracked files. | Keep |
+| `check_version.py` | Verify version fallback files stay aligned; used by CI. | Keep |
 
-## 使用步骤
+## README translations
 
-### 1. 分析(免费,不调 AI)
+`README.md` is the source for the ten localized root READMEs. Update their content
+together, keep command blocks and explicit section anchors unchanged, and use
+existing Chinese guide counterparts where available. Run `python scripts/check_docs.py`
+to check headings, links, images, commands, and the source revision marker.
 
-```bash
-node scripts/i18n-diff.js            # 统计各语言缺失数量
-node scripts/i18n-diff.js --detail   # 列出每种语言前 50 个缺失 key
-```
-
-### 2. AI 全自动翻译
-
-**首选 provider: Anthropic(Claude 3.5 Haiku,便宜且翻译质量好)**
-
-PowerShell(Windows):
-
-```powershell
-$env:ANTHROPIC_API_KEY="sk-ant-..."
-
-# 先 dry-run 验证(不改文件,只跑 1 个小批次)
-node scripts/i18n-fill-ai.js --lang=ja-JP --batch=20 --dry-run
-
-# 正式跑单语言
-node scripts/i18n-fill-ai.js --lang=ja-JP
-
-# 一次跑完所有语言(推荐,约 10-20 分钟)
-node scripts/i18n-fill-ai.js --all
-```
-
-CMD:
-
-```cmd
-set ANTHROPIC_API_KEY=sk-ant-...
-node scripts/i18n-fill-ai.js --all
-```
-
-Bash / Git Bash:
+After reviewing a translation against the English source, update its first-line
+`README source: sha256:` marker to the SHA-256 of the UTF-8 source with LF line
+endings. The digest can be obtained without external services:
 
 ```bash
-ANTHROPIC_API_KEY=sk-ant-... node scripts/i18n-fill-ai.js --all
+python -c "from pathlib import Path; from hashlib import sha256; print(sha256(Path('README.md').read_text(encoding='utf-8').encode('utf-8')).hexdigest())"
 ```
 
-### 3. 换 Provider
+The marker records the reviewed source revision; it does not certify translation
+quality. Review meaning and terminology as well as the automated checks.
 
-```bash
-# OpenAI (gpt-4o-mini)
-set OPENAI_API_KEY=sk-...
-node scripts/i18n-fill-ai.js --all --provider=openai
+## Backend maintenance tools
 
-# DeepSeek (超便宜,deepseek-chat)
-set DEEPSEEK_API_KEY=sk-...
-node scripts/i18n-fill-ai.js --all --provider=deepseek
+The tools below live in [`backend_api_python/scripts/`](../backend_api_python/scripts/).
+They are operational utilities, not normal application startup steps. Review the
+script and its arguments before use. Database repair tools require a backup and
+an explicit target; some write immediately rather than offering a dry run.
 
-# OpenRouter (一个 key 打所有模型)
-set OPENROUTER_API_KEY=sk-or-...
-node scripts/i18n-fill-ai.js --all --provider=openrouter --model=anthropic/claude-3.5-haiku
-```
+| Scripts | Purpose and scope |
+| --- | --- |
+| `backend_quality_check.py`, `check_requirements_lock.py`, `check_production_config.py` | Static quality, dependency-lock consistency, and production configuration validation. |
+| `export_openapi.py`, `validate_strategy_v2_catalog.py` | API export and strategy catalog validation. |
+| `build_default_cn_hk_universe_seed.py`, `build_default_global_universe_seed.py`, `generate_market_symbols_seed_sql.py` | Reproducible seed generation; inspect generated files before applying them. |
+| `sync_market_symbols.py`, `refresh_public_universe_snapshots.py`, `backfill_public_universe_history.py`, `import_fundamental_snapshots.py` | Import or refresh market, universe, and fundamental data. These can write persistent data. |
+| `audit_strategy_runtime.py`, `audit_macd_kdj_run.py` | Runtime and MACD/KDJ run diagnostics; the latter has strategy-specific assumptions. |
+| `benchmark_grid_replay.py`, `stress_backtest_engine_v2.py` | Replay benchmarks and backtest load diagnostics. |
+| `probe_crypto_history_pagination.py`, `verify_crypto_kline_matrix.py`, `verify_moex.py` | Live data-source diagnostics requiring network access. |
+| `exchange_smoke_test.py`, `verify_grid_fill_sync.py` | Exchange and fill-sync diagnostics; review account and order settings before execution. |
+| `migrate_canonical_symbols.py`, `migrate_robot_v2_capital_scaling.py`, `backfill_zero_trades.py`, `reconcile_grid_phantom_ledger.py` | Targeted data repairs; default to preview and require `--apply` to write. |
+| `repair_strategy_source_contracts.py` | Repairs saved strategy contracts; use `--dry-run` to preview. |
+| `backfill_marketplace_strategy_contracts.py` | Backfills marketplace contracts and writes directly. |
+| `run_calibration.py`, `run_reflection_task.py` | Explicit calibration and reflection jobs; inspect provider and job configuration first. |
 
-### 4. 全部参数
-
-```
---lang=xx-YY        目标语言(或用 --all)
---all               处理 ar-SA / de-DE / fr-FR / ja-JP / ko-KR / th-TH / vi-VN / zh-TW
---provider=...      anthropic(默认) / openai / deepseek / openrouter
---model=...         覆盖默认模型
---batch=N           每次请求翻译的 key 数(默认 80,建议 50-100)
---concurrency=N     并发批次数(默认 3,提速可设 5-8)
---dry-run           只预览不写文件
---no-cache          强制重新翻译(默认会从 scripts/.i18n-cache 读缓存)
---retry=N           单批失败重试次数(默认 3)
-```
-
-## 工具特性
-
-### 安全
-
-- 写入前会把原文件备份到 `<lang>.js.bak`(已加进 .gitignore)
-- 翻译结果缓存到 `scripts/.i18n-cache/<lang>.json`,中断后重跑只续翻未完成部分
-- 只在文件尾部 `const locale = { ... }` 内追加新 key,**不会动现有 key 和注释**
-- 只填充 `missing = (zh-CN ∪ en-US 的 keys) - 目标语言已有`,不会改写目标语言已有翻译
-
-### 成本估算(仅供参考)
-
-| Provider | 模型 | 翻译约 16000 条(全部 8 种语言)预估费用 |
-| -------- | ---- | ---- |
-| Anthropic | claude-3-5-haiku-latest | ~¥10-15 |
-| OpenAI | gpt-4o-mini | ~¥5-10 |
-| DeepSeek | deepseek-chat | ~¥1-3 |
-| OpenRouter | anthropic/claude-3.5-haiku | 同 Anthropic |
-
-### 质量提示
-
-- Prompt 已内置金融/加密货币术语约束(BTC/USDT/OKX 等专有名词不翻)
-- 占位符 `{count}`、`%d`、`%s`、`\n` 明确要求保留
-- 对 zh-TW 会触发「简转繁 + 换台湾术语」(如 软件→軟體、网络→網路)
-
-## 工作流
-
-推荐先 dry-run 一个语言看一批翻译效果,满意后再 `--all`:
-
-```bash
-# 1. 看看会翻成什么样
-$env:ANTHROPIC_API_KEY="sk-ant-..."
-node scripts/i18n-fill-ai.js --lang=ja-JP --batch=20 --dry-run
-
-# 2. 查看生成的缓存样本
-type scripts\.i18n-cache\ja-JP.json | more
-
-# 3. 满意后真跑
-node scripts/i18n-fill-ai.js --all
-
-# 4. 验证
-node scripts/i18n-diff.js
-```
-
-## 回滚
-
-每次运行会在目标文件旁生成 `.bak` 原文件备份。如果翻译不理想:
-
-```bash
-# 单个文件回滚
-copy QuantDinger-Vue-src\src\locales\lang\ja-JP.js.bak QuantDinger-Vue-src\src\locales\lang\ja-JP.js
-
-# 全部回滚
-for %f in (QuantDinger-Vue-src\src\locales\lang\*.bak) do copy "%f" "%~dpnf"
-```
-
-跑完满意后:
-
-```bash
-# 删除所有 .bak
-del QuantDinger-Vue-src\src\locales\lang\*.bak
-# 删除缓存
-rmdir /s /q scripts\.i18n-cache
-```
+Versioned database upgrades belong in
+[`backend_api_python/migrations/`](../backend_api_python/migrations/), not in ad hoc
+source-rewriting utilities.

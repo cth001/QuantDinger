@@ -5,16 +5,25 @@ REST endpoints for marketplace listings, purchases, comments, author dashboard,
 and admin review.
 """
 
+
 from flask import g, jsonify, request
 from app.openapi.blueprint import HumanBlueprint as Blueprint
 
 from app.utils.auth import login_required
 from app.utils.logger import get_logger
 from app.services.community_service import get_community_service
+from app.services.market_share import generate_market_share_draft, normalize_share_format
+from app.services.settings.capabilities import is_marketplace_enabled
 
 logger = get_logger(__name__)
 
 community_blp = Blueprint("community", __name__)
+
+
+@community_blp.before_request
+def require_marketplace_enabled():
+    if not is_marketplace_enabled():
+        return jsonify({'code': 0, 'msg': 'marketplace_disabled'}), 404
 
 
 # ==========================================
@@ -32,20 +41,53 @@ def get_market_indicators():
         page_size: Page size (default 12)
         keyword: Search keyword
         pricing_type: 'free' / 'paid' / empty (all)
-        sort_by: 'score' (default) / 'newest' / 'hot' / 'price_asc' /
-                 'price_desc' / 'rating'.
-                 'score' sorts by the composite multi-factor backtest score
-                 (see services/experiment/scoring.py) and is now the
+        vip_free: 1/true to show VIP-free paid assets only
+        code_visibility: 'visible' / 'hidden' / empty (all)
+        min_price, max_price: Numeric price bounds
+        sort_by: 'score' (default) / 'recommended' / 'newest' / 'hot' / 'price_asc' /
+                 'price_desc' / 'rating' / 'views' / 'installs' /
+                 'annual_return' / 'max_drawdown' / 'sharpe' / 'users'.
+        sort_order: 'asc' / 'desc' for sortable catalog columns.
+                 'score' sorts by the composite Strategy API V2 backtest score
+                 (see services/community_kpis.py) and is now the
                  default — putting genuinely well-performing indicators
                  at the top of the marketplace, not just the newest ones.
+                 'recommended' mixes two established listings with one listing
+                 published during the previous 14 days.
     """
     try:
         page = int(request.args.get('page', 1))
         page_size = int(request.args.get('page_size', 12))
         keyword = request.args.get('keyword', '').strip()
         pricing_type = request.args.get('pricing_type', '').strip() or None
+        vip_free_raw = request.args.get('vip_free', '').strip().lower()
+        vip_free = vip_free_raw in ('1', 'true', 'yes', 'y', 'on')
+        code_visibility = request.args.get('code_visibility', '').strip().lower() or None
+        def _parse_price_bound(value):
+            value = (value or '').strip()
+            if not value:
+                return None
+            try:
+                parsed = float(value)
+                return parsed if parsed >= 0 else None
+            except (TypeError, ValueError):
+                return None
+
+        min_price = _parse_price_bound(request.args.get('min_price'))
+        max_price = _parse_price_bound(request.args.get('max_price'))
+        if min_price is not None and max_price is not None and min_price > max_price:
+            min_price, max_price = max_price, min_price
         sort_by = request.args.get('sort_by', 'score').strip()
+        sort_order = request.args.get('sort_order', '').strip().lower()
+        if sort_order not in {'asc', 'desc'}:
+            sort_order = None
         asset_type = request.args.get('asset_type', '').strip() or None
+        market = request.args.get('market', '').strip() or None
+        market_type = request.args.get('market_type', '').strip().lower() or None
+        binding_mode = request.args.get('binding_mode', '').strip().lower() or None
+        strategy_type = request.args.get('strategy_type', '').strip().lower() or None
+        direction_mode = request.args.get('direction_mode', '').strip().lower() or None
+        leverage = request.args.get('leverage', '').strip().lower() or None
         
         page_size = min(max(page_size, 1), 50)
         
@@ -61,10 +103,21 @@ def get_market_indicators():
             page_size=page_size,
             keyword=keyword if keyword else None,
             pricing_type=pricing_type,
+            vip_free=vip_free,
+            code_visibility=code_visibility,
+            min_price=min_price,
+            max_price=max_price,
             sort_by=sort_by,
+            sort_order=sort_order,
             user_id=g.user_id,
             accept_language=accept_lang,
             asset_type=asset_type,
+            market=market,
+            market_type=market_type,
+            binding_mode=binding_mode,
+            strategy_type=strategy_type,
+            direction_mode=direction_mode,
+            leverage=leverage,
         )
         
         return jsonify({'code': 1, 'msg': 'success', 'data': result})
@@ -89,6 +142,7 @@ def get_indicator_detail(indicator_id: int):
             indicator_id,
             user_id=g.user_id,
             accept_language=accept_lang,
+            is_admin=_is_admin(),
         )
         
         if not result:
@@ -99,6 +153,30 @@ def get_indicator_detail(indicator_id: int):
     except Exception as e:
         logger.error(f"get_indicator_detail failed: {e}")
         return jsonify({'code': 0, 'msg': str(e), 'data': None}), 500
+
+
+@community_blp.route("/indicators/<int:indicator_id>/compatibility", methods=["GET"])
+@login_required
+def check_strategy_compatibility(indicator_id: int):
+    result = get_community_service().check_strategy_compatibility(
+        indicator_id,
+        target_instrument=request.args.get('target_instrument', '').strip(),
+    )
+    if result is None:
+        return jsonify({'code': 0, 'msg': 'indicator_not_found', 'data': None}), 404
+    return jsonify({'code': 1, 'msg': 'success', 'data': result})
+
+
+@community_blp.route("/indicators/<int:indicator_id>/adapt", methods=["POST"])
+@login_required
+def adapt_marketplace_strategy(indicator_id: int):
+    payload = request.get_json(silent=True) or {}
+    ok, msg, data = get_community_service().adapt_marketplace_strategy(
+        int(g.user_id),
+        indicator_id,
+        target_instrument=str(payload.get('target_instrument') or payload.get('targetInstrument') or '').strip(),
+    )
+    return jsonify({'code': 1 if ok else 0, 'msg': msg, 'data': data}), (200 if ok else 400)
 
 
 # ==========================================
@@ -145,7 +223,8 @@ def sync_purchased_indicator(indicator_id: int):
 
     Preconditions:
         - Caller must have purchased the indicator
-        - Original listing must still be published
+        - Published listings sync from the latest marketplace code
+        - Unpublished/deleted listings can still restore from the purchase snapshot
     """
     try:
         service = get_community_service()
@@ -215,11 +294,49 @@ def get_author_summary():
 
 
 @community_blp.route("/author/published", methods=["GET"])
+@community_blp.doc(
+    description=(
+        "Returns paginated marketplace listings owned by the current author, "
+        "including timestamps, review state, sales, revenue, and rating."
+    ),
+    parameters=[
+        {"in": "query", "name": "page", "schema": {"type": "integer", "minimum": 1, "default": 1}},
+        {
+            "in": "query", "name": "page_size",
+            "schema": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20},
+        },
+        {
+            "in": "query", "name": "keyword",
+            "description": "Case-insensitive name, description, or listing ID search.",
+            "schema": {"type": "string"},
+        },
+        {
+            "in": "query", "name": "asset_type",
+            "schema": {"type": "string", "enum": ["indicator", "script_template"]},
+        },
+        {
+            "in": "query", "name": "review_status",
+            "schema": {"type": "string", "enum": ["approved", "pending", "rejected"]},
+        },
+        {
+            "in": "query", "name": "sort_by",
+            "schema": {
+                "type": "string",
+                "enum": ["updated_at", "created_at", "name", "sales", "revenue", "rating", "price"],
+                "default": "updated_at",
+            },
+        },
+        {
+            "in": "query", "name": "sort_order",
+            "schema": {"type": "string", "enum": ["asc", "desc"], "default": "desc"},
+        },
+    ],
+)
 @login_required
 def get_author_published():
-    """List indicators published by the author with per-item sales, revenue, and rating."""
+    """Search, filter, and sort the author's published marketplace listings."""
     try:
-        page = int(request.args.get('page', 1))
+        page = max(int(request.args.get('page', 1)), 1)
         page_size = int(request.args.get('page_size', 20))
         page_size = min(max(page_size, 1), 50)
 
@@ -228,6 +345,11 @@ def get_author_published():
             user_id=g.user_id,
             page=page,
             page_size=page_size,
+            keyword=request.args.get('keyword'),
+            asset_type=request.args.get('asset_type'),
+            review_status=request.args.get('review_status'),
+            sort_by=request.args.get('sort_by', 'updated_at'),
+            sort_order=request.args.get('sort_order', 'desc'),
         )
         return jsonify({'code': 1, 'msg': 'success', 'data': result})
     except Exception as e:
@@ -256,6 +378,28 @@ def get_author_sales():
         return jsonify({'code': 1, 'msg': 'success', 'data': result})
     except Exception as e:
         logger.error(f"get_author_sales failed: {e}")
+        return jsonify({'code': 0, 'msg': str(e), 'data': None}), 500
+
+
+@community_blp.route("/author/indicators/<int:indicator_id>/unpublish", methods=["POST"])
+@login_required
+def author_unpublish_indicator(indicator_id: int):
+    """Let an author unpublish their own marketplace asset."""
+    try:
+        data = request.get_json() or {}
+        note = (data.get("note") or "").strip()
+        service = get_community_service()
+        success, message = service.author_unpublish_asset(
+            user_id=g.user_id,
+            indicator_id=indicator_id,
+            note=note,
+        )
+        if success:
+            return jsonify({'code': 1, 'msg': message, 'data': None})
+        status = 404 if message == 'indicator_not_found' else 400
+        return jsonify({'code': 0, 'msg': message, 'data': None}), status
+    except Exception as e:
+        logger.error(f"author_unpublish_indicator failed: {e}")
         return jsonify({'code': 0, 'msg': str(e), 'data': None}), 500
 
 
@@ -374,13 +518,13 @@ def get_my_comment(indicator_id: int):
 
 
 # ==========================================
-# Live performance
+# Market performance
 # ==========================================
 
 @community_blp.route("/indicators/<int:indicator_id>/performance", methods=["GET"])
 @login_required
 def get_indicator_performance(indicator_id: int):
-    """Get live performance statistics for an indicator."""
+    """Get marketplace performance statistics for an asset."""
     try:
         service = get_community_service()
         result = service.get_indicator_performance(indicator_id)
@@ -390,6 +534,54 @@ def get_indicator_performance(indicator_id: int):
     except Exception as e:
         logger.error(f"get_indicator_performance failed: {e}")
         return jsonify({'code': 0, 'msg': str(e), 'data': None}), 500
+
+
+@community_blp.route("/indicators/<int:indicator_id>/share-draft", methods=["POST"])
+@login_required
+def generate_indicator_share_draft(indicator_id: int):
+    """Generate grounded social copy from a public marketplace listing."""
+    user_id = int(g.user_id)
+    try:
+        payload = request.get_json(silent=True) or {}
+        try:
+            share_format = normalize_share_format(payload.get("format"))
+        except ValueError:
+            return jsonify({"code": 0, "msg": "unsupported_share_format", "data": None}), 400
+        locale = (
+            payload.get("locale")
+            or request.headers.get("X-App-Lang")
+            or request.headers.get("Accept-Language")
+            or "en-US"
+        )
+        service = get_community_service()
+        detail = service.get_indicator_detail(
+            indicator_id,
+            user_id=user_id,
+            accept_language=str(locale),
+            is_admin=_is_admin(),
+            increment_view=False,
+        )
+        if not detail:
+            return jsonify({"code": 0, "msg": "indicator_not_found", "data": None}), 404
+        performance = service.get_indicator_performance(indicator_id)
+
+        draft = generate_market_share_draft(
+            detail,
+            performance,
+            share_format=share_format,
+            locale=locale,
+        )
+        return jsonify({
+            "code": 1,
+            "msg": "success",
+            "data": {"draft": draft, "billing": {"unit": "million_tokens"}},
+        })
+    except ValueError:
+        logger.warning("Marketplace share generation rejected due to invalid generated data")
+        return jsonify({"code": 0, "msg": "ai_share_generation_failed", "data": None}), 502
+    except Exception as exc:
+        logger.exception("generate_indicator_share_draft failed: %s", exc)
+        return jsonify({"code": 0, "msg": "ai_share_generation_failed", "data": None}), 500
 
 
 # ==========================================
@@ -412,6 +604,10 @@ def get_pending_indicators():
         page: Page number (default 1)
         page_size: Page size (default 20)
         review_status: 'pending' / 'approved' / 'rejected' / 'all'
+        keyword: Search name, description or author
+        asset_type: 'indicator' / 'script_template' / empty
+        pricing_type: 'free' / 'paid' / 'vip_free' / empty
+        sort_by: 'newest' / 'oldest' / 'price_asc' / 'price_desc'
     """
     try:
         if not _is_admin():
@@ -420,13 +616,21 @@ def get_pending_indicators():
         page = int(request.args.get('page', 1))
         page_size = int(request.args.get('page_size', 20))
         review_status = request.args.get('review_status', 'pending').strip() or 'pending'
+        keyword = request.args.get('keyword', '').strip() or None
+        asset_type = request.args.get('asset_type', '').strip() or None
+        pricing_type = request.args.get('pricing_type', '').strip() or None
+        sort_by = request.args.get('sort_by', 'newest').strip() or 'newest'
         page_size = min(max(page_size, 1), 100)
         
         service = get_community_service()
         result = service.get_pending_indicators(
             page=page,
             page_size=page_size,
-            review_status=review_status
+            review_status=review_status,
+            keyword=keyword,
+            asset_type=asset_type,
+            pricing_type=pricing_type,
+            sort_by=sort_by,
         )
         
         return jsonify({'code': 1, 'msg': 'success', 'data': result})
@@ -439,13 +643,21 @@ def get_pending_indicators():
 @community_blp.route("/admin/review-stats", methods=["GET"])
 @login_required
 def get_review_stats():
-    """Review queue statistics (admin only)."""
+    """Review queue statistics for the active admin filters."""
     try:
         if not _is_admin():
             return jsonify({'code': 0, 'msg': 'admin_required', 'data': None}), 403
-        
+
+        keyword = request.args.get('keyword', '').strip() or None
+        asset_type = request.args.get('asset_type', '').strip() or None
+        pricing_type = request.args.get('pricing_type', '').strip() or None
+
         service = get_community_service()
-        result = service.get_review_stats()
+        result = service.get_review_stats(
+            keyword=keyword,
+            asset_type=asset_type,
+            pricing_type=pricing_type,
+        )
         
         return jsonify({'code': 1, 'msg': 'success', 'data': result})
         

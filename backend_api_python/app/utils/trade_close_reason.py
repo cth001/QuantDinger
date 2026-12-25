@@ -25,6 +25,13 @@ GRID_WATERFALL_CLOSE = "grid_waterfall_close"
 # never by the entry_price-based server SL/TP path (which is a no-op for grids).
 GRID_EQUITY_STOP_LOSS = "grid_equity_stop_loss"
 GRID_EQUITY_TAKE_PROFIT = "grid_equity_take_profit"
+GRID_EQUITY_TRAILING_STOP = "grid_equity_trailing_stop"
+DCA_EQUITY_STOP_LOSS = "dca_equity_stop_loss"
+DCA_EQUITY_TAKE_PROFIT = "dca_equity_take_profit"
+DCA_EQUITY_TRAILING_STOP = "dca_equity_trailing_stop"
+ROBOT_EQUITY_STOP_LOSS = "robot_equity_stop_loss"
+ROBOT_EQUITY_TAKE_PROFIT = "robot_equity_take_profit"
+ROBOT_EQUITY_TRAILING_STOP = "robot_equity_trailing_stop"
 GRID_OUT_OF_BOUNDS_UP = "grid_out_of_bounds_up"
 GRID_OUT_OF_BOUNDS_DOWN = "grid_out_of_bounds_down"
 
@@ -32,6 +39,12 @@ GRID_OUT_OF_BOUNDS_DOWN = "grid_out_of_bounds_down"
 SERVER_STOP_LOSS = "server_stop_loss"
 SERVER_TAKE_PROFIT = "server_take_profit"
 SERVER_TRAILING_STOP = "server_trailing_stop"
+
+# Exchange-side closes discovered by position sync (native TP/SL, liq, etc.)
+EXCHANGE_NATIVE_CLOSE = "exchange_native_close"
+EXCHANGE_FLAT_RECONCILE = "exchange_flat_reconcile"
+EXCHANGE_LIQUIDATION = "exchange_liquidation"
+EXCHANGE_ADL = "exchange_adl"
 
 # Indicator / generic script signal close (non-grid)
 INDICATOR_SIGNAL = "indicator_signal"
@@ -52,11 +65,22 @@ _LABELS_ZH: Dict[str, str] = {
     GRID_WATERFALL_CLOSE: "防瀑布平仓",
     GRID_EQUITY_STOP_LOSS: "网格净值止损",
     GRID_EQUITY_TAKE_PROFIT: "网格净值止盈",
+    GRID_EQUITY_TRAILING_STOP: "网格净值追踪止盈",
+    DCA_EQUITY_STOP_LOSS: "定投总权益止损",
+    DCA_EQUITY_TAKE_PROFIT: "定投总权益止盈",
+    DCA_EQUITY_TRAILING_STOP: "定投总权益追踪止盈",
+    ROBOT_EQUITY_STOP_LOSS: "机器人总权益止损",
+    ROBOT_EQUITY_TAKE_PROFIT: "机器人总权益止盈",
+    ROBOT_EQUITY_TRAILING_STOP: "机器人总权益追踪止盈",
     GRID_OUT_OF_BOUNDS_UP: "网格上轨突破平仓",
     GRID_OUT_OF_BOUNDS_DOWN: "网格下轨突破平仓",
     SERVER_STOP_LOSS: "止损平仓",
     SERVER_TAKE_PROFIT: "止盈平仓",
     SERVER_TRAILING_STOP: "追踪止损平仓",
+    EXCHANGE_NATIVE_CLOSE: "交易所原生平仓",
+    EXCHANGE_FLAT_RECONCILE: "交易所空仓对账平仓",
+    EXCHANGE_LIQUIDATION: "交易所强平",
+    EXCHANGE_ADL: "交易所ADL减仓",
     INDICATOR_SIGNAL: "信号触发平仓",
     LEGACY_SIGNAL_TRIGGER: "信号触发平仓",
 }
@@ -74,11 +98,22 @@ _LABELS_EN: Dict[str, str] = {
     GRID_WATERFALL_CLOSE: "Waterfall protection close",
     GRID_EQUITY_STOP_LOSS: "Grid equity stop-loss",
     GRID_EQUITY_TAKE_PROFIT: "Grid equity take-profit",
+    GRID_EQUITY_TRAILING_STOP: "Grid equity trailing take-profit",
+    DCA_EQUITY_STOP_LOSS: "DCA total-equity stop-loss",
+    DCA_EQUITY_TAKE_PROFIT: "DCA total-equity take-profit",
+    DCA_EQUITY_TRAILING_STOP: "DCA total-equity trailing take-profit",
+    ROBOT_EQUITY_STOP_LOSS: "Robot total-equity stop-loss",
+    ROBOT_EQUITY_TAKE_PROFIT: "Robot total-equity take-profit",
+    ROBOT_EQUITY_TRAILING_STOP: "Robot total-equity trailing take-profit",
     GRID_OUT_OF_BOUNDS_UP: "Grid upper-bound breakout",
     GRID_OUT_OF_BOUNDS_DOWN: "Grid lower-bound breakdown",
     SERVER_STOP_LOSS: "Stop-loss close",
     SERVER_TAKE_PROFIT: "Take-profit close",
     SERVER_TRAILING_STOP: "Trailing stop close",
+    EXCHANGE_NATIVE_CLOSE: "Exchange native close",
+    EXCHANGE_FLAT_RECONCILE: "Exchange flat reconcile close",
+    EXCHANGE_LIQUIDATION: "Exchange liquidation",
+    EXCHANGE_ADL: "Exchange ADL close",
     INDICATOR_SIGNAL: "Signal close",
     LEGACY_SIGNAL_TRIGGER: "Signal close",
 }
@@ -110,6 +145,12 @@ def infer_legacy_close_reason(
         return ""
     bt = str(bot_type or "").strip().lower()
     t = str(trade_type or "").strip().lower()
+    if t.endswith("_stop"):
+        return SERVER_STOP_LOSS
+    if t.endswith("_profit"):
+        return SERVER_TAKE_PROFIT
+    if t.endswith("_trailing"):
+        return SERVER_TRAILING_STOP
     if bt in ("grid", "dca"):
         if "long" in t:
             return GRID_REDUCE_LONG
@@ -134,9 +175,7 @@ def resolve_close_reason_for_record(
     bot_type = str(tc.get("bot_type") or "").strip().lower()
     if bot_type in ("grid", "dca"):
         return infer_legacy_close_reason(trade_type, bot_type=bot_type, stored_reason="")
-    # Indicator/script closes without an explicit reason: leave empty so UI uses
-    # per-side copy (信号触发平多/平空), not a generic bucket label.
-    return ""
+    return INDICATOR_SIGNAL
 
 
 def enrich_trade_row(

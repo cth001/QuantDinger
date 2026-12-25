@@ -30,10 +30,45 @@ from app.services.live_trading.bitget_spot import BitgetSpotClient
 from app.services.live_trading.bybit import BybitClient
 from app.services.live_trading.gate import GateSpotClient, GateUsdtFuturesClient
 from app.services.live_trading.htx import HtxClient
-from app.services.live_trading.coinbase_exchange import CoinbaseExchangeClient
-from app.services.live_trading.kraken import KrakenClient
-from app.services.live_trading.kraken_futures import KrakenFuturesClient
 from app.services.live_trading.okx import OkxClient
+
+
+@pytest.mark.parametrize("client_class,market", [(GateSpotClient, "spot"), (GateUsdtFuturesClient, "swap")])
+def test_gate_unconfirmed_submit_queries_original_text(client_class, market):
+    client = client_class.__new__(client_class)
+    client.get_order = MagicMock(return_value={"id": "12345", "status": "open", "size": 1, "left": 1})
+    client.get_contract = MagicMock(return_value={"quanto_multiplier": "0.001"})
+    details = {}
+    _, _, status = query_grid_order_fill(client, symbol="BTC/USDT", market_type=market,
+        client_order_id="g0001c001e123456789012", details=details)
+    assert status == "open"
+    assert client.get_order.call_args.kwargs["order_id"] == "t-g0001c001e123456789012"
+    assert details["exchange_order_id"] == "12345"
+
+
+@pytest.mark.parametrize("cls,market,expected", [
+    (BinanceFuturesClient, "swap", "x-BROKERg12c34"),
+    (BinanceSpotClient, "spot", "x-BROKERg12c34"),
+    (HtxClient, "swap", "1234"),
+    (HtxClient, "spot", "BROKER-g12c34"),
+])
+def test_grid_lookup_and_cancel_use_the_original_wire_id(cls, market, expected):
+    from app.services.grid.exchange_orders import cancel_grid_order
+    client = object.__new__(cls)
+    client.broker_id = "BROKER"
+    client.get_order = MagicMock(return_value={"status": "open", "orderId": "123456", "clientOrderId": expected})
+    client.cancel_order = MagicMock()
+    params = dict(symbol="BTC/USDT", market_type=market, client_order_id="g12c34")
+    details = {}
+    query_grid_order_fill(client, **params, details=details)
+    assert details["exchange_order_id"] == "123456"
+    assert client.get_order.call_args.kwargs["client_order_id"] == expected
+    cancel_grid_order(client, **params)
+    assert client.cancel_order.call_args.kwargs["client_order_id"] == expected
+    cancel_grid_order(client, **params, exchange_order_id="123456")
+    assert client.cancel_order.call_args.kwargs["order_id"] == "123456"
+    client.get_order.return_value["clientOrderId"] = "other"
+    assert query_grid_order_fill(client, **params)[2] == "unknown"
 
 
 @dataclass(frozen=True)
@@ -55,6 +90,10 @@ def _okx_call_assert(kw: Dict[str, Any]) -> None:
 def _gate_call_assert(kw: Dict[str, Any]) -> None:
     assert "symbol" not in kw
     assert kw.get("order_id") == "oid-1"
+
+
+def _gate_spot_call_assert(kw: Dict[str, Any]) -> None:
+    assert kw == {"order_id": "oid-1", "symbol": "BTC/USDT"}
 
 
 FILL_CONTRACT_CASES: Tuple[FillContractCase, ...] = (
@@ -144,9 +183,10 @@ FILL_CONTRACT_CASES: Tuple[FillContractCase, ...] = (
     FillContractCase(
         "gate_spot_filled",
         GateSpotClient,
-        {"status": "closed", "filled_amount": "0.02", "filled_total": "1300.4"},
+        {"status": "closed", "filled_amount": "0.02", "filled_total": "1300.4",
+         "fill_price": "1300.4", "avg_deal_price": "65020", "price": "66000"},
         (0.02, 65020.0, "filled"),
-        call_assert=_gate_call_assert,
+        call_assert=_gate_spot_call_assert,
     ),
     FillContractCase(
         "gate_futures_finished",
@@ -154,26 +194,6 @@ FILL_CONTRACT_CASES: Tuple[FillContractCase, ...] = (
         {"status": "finished", "filled_size": "100", "fill_price": "65000"},
         (1.0, 65000.0, "filled"),
         call_assert=_gate_call_assert,
-    ),
-    FillContractCase(
-        "coinbase_spot_done",
-        CoinbaseExchangeClient,
-        {"status": "done", "filled_size": "0.02", "executed_value": "1300.0"},
-        (0.02, 65000.0, "filled"),
-        market_type="spot",
-    ),
-    FillContractCase(
-        "kraken_spot_closed",
-        KrakenClient,
-        {"status": "closed", "vol_exec": "0.015", "cost": "975.0"},
-        (0.015, 65000.0, "filled"),
-        market_type="spot",
-    ),
-    FillContractCase(
-        "kraken_futures_filled",
-        KrakenFuturesClient,
-        {"status": "filled", "filledSize": "0.03", "avgFillPrice": "65010"},
-        (0.03, 65010.0, "filled"),
     ),
     FillContractCase(
         "htx_filled",
@@ -229,44 +249,3 @@ def test_query_grid_order_fill_returns_unknown_when_get_order_raises():
         exchange_order_id="oid-1",
     )
     assert (filled, avg, status) == (0.0, 0.0, "unknown")
-
-
-def test_poller_marks_filled_when_exchange_reports_fill():
-    """End-to-end: poller uses query_grid_order_fill and updates repo status."""
-    from unittest.mock import patch
-
-    from app.services.grid.poller import GridFillPoller
-    from app.services.grid.resting_orders_repo import GridRestingOrder
-
-    poller = GridFillPoller()
-    runner = MagicMock()
-    runner.symbol = "BTC/USDT"
-    runner.exchange_config = {"product_type": "USDT-FUTURES"}
-    runner.market_type = "swap"
-    runner.engine.on_order_filled = MagicMock()
-
-    client = _make_client(BitgetMixClient)
-
-    order = GridRestingOrder(
-        id=42,
-        strategy_id=1,
-        symbol="BTC/USDT",
-        quantity=0.01,
-        processed_fill_qty=0.0,
-        filled_quantity=0.0,
-        status="open",
-        exchange_order_id="ex-42",
-    )
-
-    with patch(
-        "app.services.grid.poller.query_grid_order_fill",
-        return_value=(0.01, 70000.0, "filled"),
-    ):
-        with patch.object(poller._repo, "update_status") as upd:
-            poller._poll_order(runner, client, order, "swap")
-            upd.assert_called()
-            kwargs = upd.call_args.kwargs
-            status_val = kwargs.get("status")
-            if status_val is None and upd.call_args.args:
-                status_val = upd.call_args.args[1] if len(upd.call_args.args) > 1 else None
-            assert status_val == "filled"

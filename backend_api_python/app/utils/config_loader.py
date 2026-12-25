@@ -1,8 +1,8 @@
 """
 Config loader (local-only).
 
-This project is fully localized: all sensitive configuration should come from
-`backend_api_python/.env` (or OS environment variables).
+All sensitive configuration should come from the project-root `.env` or OS
+environment variables.
 
 We keep the return shape compatible with the old PHP `loadConfig`:
 flat keys like `openrouter.api_key` become nested dicts like:
@@ -12,13 +12,41 @@ flat keys like `openrouter.api_key` become nested dicts like:
 """
 from typing import Dict, Any, Optional, List, Tuple
 import os
+from pathlib import Path
 
 from app.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
-# 配置缓存
+# Config cache.
 _config_cache: Optional[Dict[str, Any]] = None
+_env_loaded = False
+
+
+def _load_env_files_once() -> None:
+    """Load the unified .env when the process entrypoint did not do it."""
+    global _env_loaded
+    if _env_loaded:
+        return
+    _env_loaded = True
+    try:
+        from dotenv import load_dotenv
+    except Exception as e:
+        logger.debug(f"python-dotenv unavailable; using process env only: {e}")
+        return
+
+    backend_dir = Path(__file__).resolve().parents[2]
+    configured_path = os.environ.get("QUANTDINGER_ENV_FILE")
+    if configured_path:
+        env_path = Path(configured_path)
+    elif backend_dir.name == "backend_api_python":
+        env_path = backend_dir.parent / ".env"
+    else:
+        env_path = backend_dir / ".env"
+    if env_path.exists():
+        # Container/orchestrator environment is authoritative. In particular,
+        # process-role variables must not be replaced by a local dotenv file.
+        load_dotenv(env_path, override=False)
 
 
 def load_addon_config() -> Dict[str, Any]:
@@ -32,9 +60,10 @@ def load_addon_config() -> Dict[str, Any]:
     """
     global _config_cache
     
-    # 如果缓存存在，直接返回
+    # Return cached config when available.
     if _config_cache is not None:
         return _config_cache
+    _load_env_files_once()
     
     config: Dict[str, Any] = {}
 
@@ -65,8 +94,7 @@ def load_addon_config() -> Dict[str, Any]:
         ('OPENROUTER_API_KEY', 'openrouter.api_key', 'string'),
         ('OPENROUTER_API_URL', 'openrouter.api_url', 'string'),
         ('OPENROUTER_MODEL', 'openrouter.model', 'string'),
-        ('OPENROUTER_TEMPERATURE', 'openrouter.temperature', 'float'),
-        ('OPENROUTER_MAX_TOKENS', 'openrouter.max_tokens', 'int'),
+        ('LLM_MAX_TOKENS', 'llm.max_tokens', 'int'),
         ('OPENROUTER_TIMEOUT', 'openrouter.timeout', 'int'),
         ('OPENROUTER_CONNECT_TIMEOUT', 'openrouter.connect_timeout', 'int'),
         
@@ -111,6 +139,8 @@ def load_addon_config() -> Dict[str, Any]:
 
         # LLM Provider Selection
         ('LLM_PROVIDER', 'llm.provider', 'string'),
+        ('LLM_PROXY_URL', 'llm.proxy_url', 'string'),
+        ('LLM_USE_SYSTEM_PROXY', 'llm.use_system_proxy', 'bool'),
 
         # App
         ('RATE_LIMIT', 'app.rate_limit', 'int'),
@@ -126,14 +156,32 @@ def load_addon_config() -> Dict[str, Any]:
         ('FINNHUB_API_KEY', 'finnhub.api_key', 'string'),
         ('FINNHUB_TIMEOUT', 'finnhub.timeout', 'int'),
         ('FINNHUB_RATE_LIMIT', 'finnhub.rate_limit', 'int'),
+        ('FINNHUB_FREE_ONLY', 'finnhub.free_only', 'bool'),
+
+        # Trading Economics calendar (guest/free works without a paid key)
+        ('TRADING_ECONOMICS_CLIENT', 'tradingeconomics.client', 'string'),
+        ('TRADING_ECONOMICS_KEY', 'tradingeconomics.key', 'string'),
+        ('TRADING_ECONOMICS_BASE_URL', 'tradingeconomics.base_url', 'string'),
+        ('TRADING_ECONOMICS_TIMEOUT', 'tradingeconomics.timeout', 'int'),
+
+        # Macro research sources
+        ('FRED_API_KEY', 'fred.api_key', 'string'),
+        ('FRED_BASE_URL', 'fred.base_url', 'string'),
+        ('FRED_TIMEOUT', 'fred.timeout', 'int'),
+        ('BLS_API_KEY', 'bls.api_key', 'string'),
+        ('BLS_BASE_URL', 'bls.base_url', 'string'),
+        ('BLS_TIMEOUT', 'bls.timeout', 'int'),
+        ('BEA_API_KEY', 'bea.api_key', 'string'),
+        ('BEA_BASE_URL', 'bea.base_url', 'string'),
+        ('BEA_TIMEOUT', 'bea.timeout', 'int'),
 
         # Crypto analytics
         ('COINGLASS_API_KEY', 'coinglass.api_key', 'string'),
         ('CRYPTOQUANT_API_KEY', 'cryptoquant.api_key', 'string'),
 
-        # CCXT
-        ('CCXT_DEFAULT_EXCHANGE', 'ccxt.default_exchange', 'string'),
-        ('CCXT_TIMEOUT', 'ccxt.timeout', 'int'),
+        # Native cryptocurrency public APIs
+        ('CRYPTO_PUBLIC_DEFAULT_EXCHANGE', 'crypto_public.default_exchange', 'string'),
+        ('CRYPTO_PUBLIC_TIMEOUT', 'crypto_public.timeout', 'int'),
 
         # Other sources
         ('YFINANCE_TIMEOUT', 'yfinance.timeout', 'int'),
@@ -147,13 +195,26 @@ def load_addon_config() -> Dict[str, Any]:
         ('SEARCH_MAX_RESULTS', 'search.max_results', 'int'),
         ('SEARCH_GOOGLE_API_KEY', 'search.google.api_key', 'string'),
         ('SEARCH_GOOGLE_CX', 'search.google.cx', 'string'),
-        ('SEARCH_BING_API_KEY', 'search.bing.api_key', 'string'),
+        ('SEARCH_SEARXNG_BASE_URL', 'search.searxng.base_url', 'string'),
+        ('SEARCH_SEARXNG_ENGINES', 'search.searxng.engines', 'string'),
+        ('SEARCH_SEARXNG_CATEGORIES', 'search.searxng.categories', 'string'),
+        ('SEARCH_SEARXNG_LANGUAGE', 'search.searxng.language', 'string'),
+        ('SEARCH_SEARXNG_TIMEOUT', 'search.searxng.timeout', 'int'),
         
         # Tavily (AI-optimized search)
         ('TAVILY_API_KEYS', 'tavily.api_keys', 'string'),
         
         # SerpAPI (Google/Bing scraper)
         ('SERPAPI_KEYS', 'serpapi.api_keys', 'string'),
+
+        # Free/global news and company news/sentiment
+        ('GDELT_BASE_URL', 'gdelt.base_url', 'string'),
+        ('GDELT_TIMEOUT', 'gdelt.timeout', 'int'),
+        ('GDELT_MAX_RESULTS', 'gdelt.max_results', 'int'),
+        ('ALPHA_VANTAGE_API_KEY', 'alpha_vantage.api_key', 'string'),
+        ('ALPHA_VANTAGE_BASE_URL', 'alpha_vantage.base_url', 'string'),
+        ('ALPHA_VANTAGE_TIMEOUT', 'alpha_vantage.timeout', 'int'),
+        ('ALPHA_VANTAGE_NEWS_LIMIT', 'alpha_vantage.news_limit', 'int'),
     ]
 
     for env_name, dotted_key, value_type in mappings:
@@ -172,16 +233,16 @@ def load_addon_config() -> Dict[str, Any]:
 
 def _convert_config_value(value: str, value_type: str) -> Any:
     """
-    根据类型转换配置值（与PHP端convertConfigValue方法保持一致）
-    
+    Convert configuration values by type.
+
     Args:
-        value: 配置值字符串（可能为None）
-        value_type: 配置类型
-        
+        value: Raw configuration value string.
+        value_type: Target configuration type.
+
     Returns:
-        转换后的配置值
+        Converted configuration value.
     """
-    # 处理 None 或空值
+    # Handle None or empty values.
     if value is None or value == '':
         if value_type == 'int':
             return 0
@@ -211,7 +272,7 @@ def _convert_config_value(value: str, value_type: str) -> Any:
             return str(value) if value is not None else ''
     except (ValueError, TypeError) as e:
         logger.warning(f"Config value type conversion failed: value={value}, type={value_type}, error={str(e)}")
-        # 转换失败时返回默认值
+        # Return the raw value when conversion fails.
         if value_type == 'int':
             return 0
         elif value_type == 'float':
@@ -226,10 +287,10 @@ def _convert_config_value(value: str, value_type: str) -> Any:
 
 def get_internal_api_key() -> Optional[str]:
     """
-    获取内部API密钥（优先从环境变量读取）
-    
+    Get the internal API key from environment-backed configuration.
+
     Returns:
-        内部API密钥，如果未配置则返回None
+        Internal API key, or None when unset.
     """
     try:
         env_val = os.getenv('INTERNAL_API_KEY', '').strip()
@@ -251,10 +312,8 @@ def get_internal_api_key() -> Optional[str]:
 
 
 def clear_config_cache():
-    """
-    清除配置缓存（配置更新后调用）
-    """
-    global _config_cache
+    """Clear the configuration cache."""
+    global _config_cache, _env_loaded
     _config_cache = None
+    _env_loaded = False
     logger.debug("Addon config cache cleared")
-

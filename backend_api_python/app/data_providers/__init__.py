@@ -58,6 +58,8 @@ CACHE_TTL = {
     # News & calendar — slow-moving, can be cached aggressively.
     "market_news": 180,
     "economic_calendar": 3600,
+    "economic_calendar_v2": 3600,
+    "economic_calendar_v3": 3600,
     # Macro sentiment (Fear&Greed, VIX, DXY...) — daily-ish cadence so 6h
     # is fine. SWR lets us return the previous payload while we refresh.
     "market_sentiment": 21600,
@@ -96,6 +98,24 @@ _bg_refreshing_lock = threading.Lock()
 _swr_executor = ThreadPoolExecutor(
     max_workers=4, thread_name_prefix="dp-swr"
 )
+
+
+def _storage_key(key):
+    from app.services.market_data_service import market_data
+
+    return f"dp:{market_data.namespace}:{key}" if market_data.namespace else f"dp:{key}"
+
+
+def section_quotes(section, native):
+    """One overview feed for dashboard, scanners and heatmaps."""
+    from app.services.market_data_service import market_data
+    from app.services.market_scheduler import market_scheduler
+
+    def fetch():
+        adapter = market_data.resolve("Overview", "", "", lambda _: None)
+        return adapter.get_market_overview(section) if adapter is not None else native()
+
+    return market_scheduler.read("Overview", "overview", section, fetch)
 
 
 def _get_lock(key: str) -> threading.Lock:
@@ -161,7 +181,7 @@ def get_cached(key: str, ttl: int | None = None) -> Optional[Any]:
     only used as a hint — actual expiry is governed by the envelope stored
     at write-time. Returns ``None`` for cache miss or hard-expired entries.
     """
-    raw = _cm().get(f"dp:{key}")
+    raw = _cm().get(_storage_key(key))
     value, is_fresh = _unwrap_envelope(raw)
     if value is None:
         return None
@@ -182,7 +202,7 @@ def set_cached(key: str, data: Any, ttl: int | None = None):
     effective_ttl = ttl or CACHE_TTL.get(key, _DEFAULT_TTL)
     envelope = _wrap_envelope(data, effective_ttl)
     backend_ttl = effective_ttl * SWR_MULTIPLIER
-    _cm().set(f"dp:{key}", envelope, ttl=backend_ttl)
+    _cm().set(_storage_key(key), envelope, ttl=backend_ttl)
 
 
 def cached_or_compute(
@@ -213,7 +233,7 @@ def cached_or_compute(
     if force:
         return _compute_and_store(key, compute, effective_ttl)
 
-    raw = _cm().get(f"dp:{key}")
+    raw = _cm().get(_storage_key(key))
     value, is_fresh = _unwrap_envelope(raw)
 
     if value is not None and is_fresh:
@@ -230,7 +250,7 @@ def cached_or_compute(
     with lock:
         # Double-check after acquiring the lock: another thread may have
         # populated the cache while we waited.
-        raw = _cm().get(f"dp:{key}")
+        raw = _cm().get(_storage_key(key))
         value, is_fresh = _unwrap_envelope(raw)
         if value is not None and is_fresh:
             return value
@@ -248,7 +268,7 @@ def _compute_and_store(key: str, compute: Callable[[], Any], ttl: int) -> Any:
         return None
     try:
         envelope = _wrap_envelope(result, ttl)
-        _cm().set(f"dp:{key}", envelope, ttl=ttl * SWR_MULTIPLIER)
+        _cm().set(_storage_key(key), envelope, ttl=ttl * SWR_MULTIPLIER)
     except Exception as e:
         logger.error("Cache write failed for key %s: %s", key, e)
     return result
@@ -296,7 +316,7 @@ def invalidate(key: str) -> None:
     backend rejects the delete (we never want a route-side eviction call
     to crash the request)."""
     try:
-        _cm().delete(f"dp:{key}")
+        _cm().delete(_storage_key(key))
     except Exception as e:
         logger.debug("Cache invalidate(%s) failed: %s", key, e)
 
@@ -313,8 +333,13 @@ def clear_cache():
     else:
         try:
             import redis as _redis
+            from app.config.redis_urls import cache_key
+
             if isinstance(cm._client, _redis.Redis):
-                for key in cm._client.scan_iter("dp:*"):
+                # CacheManager namespaces every key.  Scanning bare ``dp:*``
+                # leaves Redis entries behind even though the in-memory
+                # implementation clears correctly.
+                for key in cm._client.scan_iter(cache_key("dp:*")):
                     cm._client.delete(key)
         except Exception:
             pass

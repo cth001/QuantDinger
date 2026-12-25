@@ -14,58 +14,79 @@ from flask import g, jsonify, request
 
 from app.config.settings import Config
 from app.utils.logger import get_logger
+from app.utils.role_access import role_can_trade
 
 logger = get_logger(__name__)
-
-_MIN_JWT_SECRET_BYTES = 32
-_jwt_warnings_configured = False
+_RECOMMENDED_JWT_SECRET_BYTES = 32
+_jwt_secret_warning_configured = False
 
 
 def _configure_jwt_secret_warnings() -> None:
-    """Log once if SECRET_KEY is short; suppress per-request PyJWT spam."""
-    global _jwt_warnings_configured
-    if _jwt_warnings_configured:
+    """Validate the signing key and configure the legacy-length warning.
+
+    The historical name is retained for compatibility with the application
+    factory and any third-party integrations that import it.
+    """
+    global _jwt_secret_warning_configured
+
+    secret = Config.SECRET_KEY
+    if _jwt_secret_warning_configured:
         return
-    key_len = len((Config.SECRET_KEY or "").encode("utf-8"))
-    if key_len < _MIN_JWT_SECRET_BYTES:
+    key_len = len(secret.encode('utf-8'))
+    if key_len < _RECOMMENDED_JWT_SECRET_BYTES:
         logger.warning(
-            "SECRET_KEY is %d bytes (< %d recommended for HS256). "
-            "Set a longer random value in .env, e.g. "
-            "`python -c \"import secrets; print(secrets.token_hex(32))\"`. "
-            "Existing sessions will invalidate after you change it.",
+            "SECRET_KEY is %d bytes; accepted for legacy compatibility, "
+            "but 32+ random bytes are recommended",
             key_len,
-            _MIN_JWT_SECRET_BYTES,
         )
-    warnings.filterwarnings(
-        "ignore",
-        message=r".*HMAC key is .* bytes long.*",
-        category=Warning,
-    )
-    _jwt_warnings_configured = True
+    try:
+        from jwt.warnings import InsecureKeyLengthWarning
+
+        warnings.filterwarnings("ignore", category=InsecureKeyLengthWarning)
+    except (ImportError, AttributeError):
+        # Older PyJWT releases do not expose this warning category.
+        warnings.filterwarnings(
+            "ignore",
+            message=r".*HMAC key is .*bytes long.*",
+            category=Warning,
+        )
+    _jwt_secret_warning_configured = True
 
 
-def generate_token(user_id: int, username: str, role: str = 'user', token_version: int = 1) -> str:
+def generate_token(
+    user_id: int,
+    username: str,
+    role: str = 'user',
+    token_version: int = 1,
+    client_type: str = 'pc',
+    client_token_version: int = 1,
+) -> str:
     """
     Generate JWT token with user information.
     
     Args:
         user_id: User ID
         username: Username
-        role: User role (admin/manager/user/viewer)
-        token_version: Token version for single-client enforcement
+        role: User role (admin/user/viewer)
+        token_version: Account-wide security version
+        client_type: Session slot, either pc or mobile
+        client_token_version: Version within the selected session slot
     
     Returns:
         JWT token string
     """
     try:
         _configure_jwt_secret_warnings()
+        now = datetime.datetime.now(datetime.timezone.utc)
         payload = {
-            'exp': datetime.datetime.utcnow() + datetime.timedelta(days=7),
-            'iat': datetime.datetime.utcnow(),
+            'exp': now + datetime.timedelta(days=7),
+            'iat': now,
             'sub': username,
             'user_id': user_id,
             'role': role,
-            'token_version': token_version,  # 用于单一客户端登录控制
+            'token_version': token_version,
+            'client_type': client_type,
+            'client_token_version': client_token_version,
         }
         return jwt.encode(
             payload,
@@ -89,18 +110,105 @@ def verify_token(token: str) -> dict:
     """
     try:
         _configure_jwt_secret_warnings()
-        payload = jwt.decode(token, Config.SECRET_KEY, algorithms=['HS256'])
-        
-        # 验证 token_version（单一客户端登录控制）
+        payload = jwt.decode(
+            token,
+            Config.SECRET_KEY,
+            algorithms=['HS256'],
+            options={
+                'require': [
+                    'exp',
+                    'iat',
+                    'sub',
+                    'user_id',
+                    'token_version',
+                    'client_type',
+                    'client_token_version',
+                ],
+            },
+        )
+
         user_id = payload.get('user_id')
         token_version = payload.get('token_version')
-        
-        if user_id and token_version is not None:
-            # 检查数据库中的 token_version 是否匹配
-            if not _verify_token_version(user_id, token_version):
-                logger.debug(f"Token version mismatch for user {user_id}: expected current, got {token_version}")
+        client_type = payload.get('client_type')
+        client_token_version = payload.get('client_token_version')
+
+        if (
+            not isinstance(user_id, int)
+            or isinstance(user_id, bool)
+            or user_id <= 0
+            or not isinstance(token_version, int)
+            or isinstance(token_version, bool)
+            or token_version < 1
+            or client_type not in ('pc', 'mobile')
+            or not isinstance(client_token_version, int)
+            or isinstance(client_token_version, bool)
+            or client_token_version < 1
+        ):
+            logger.debug("Token contains invalid account or client session claims")
+            return None
+
+        if not _verify_client_token_version(user_id, client_type, client_token_version):
+            logger.debug(
+                "Client token version mismatch for user %s in %s slot",
+                user_id,
+                client_type,
+            )
+            return None
+
+        # Keep the session-version check in one independently testable
+        # helper.  The authoritative user row is still loaded below for the
+        # role/existence check, so a JWT claim can never supply authorization.
+        if not _verify_token_version(user_id, token_version):
+            logger.debug(
+                "Token version mismatch for user %s: expected current, got %s",
+                user_id,
+                token_version,
+            )
+            return None
+
+        auth_user = _get_user_auth_state(user_id)
+        if not auth_user or auth_user.get('status') != 'active':
+            logger.debug("Token subject does not exist or is not active: %s", user_id)
+            return None
+
+        # Re-check the version from the same authoritative row used for role
+        # authorization. This closes the small race where a logout/version
+        # bump happens between the helper check and the role lookup.
+        db_token_version = auth_user.get('token_version')
+        if db_token_version is None:
+            db_token_version = 1
+        try:
+            if token_version != int(db_token_version):
+                logger.debug(
+                    "Token version changed during verification for user %s",
+                    user_id,
+                )
                 return None
-        
+        except (TypeError, ValueError):
+            logger.warning("Rejecting user %s with invalid database token_version", user_id)
+            return None
+
+        if not _verify_client_token_version(user_id, client_type, client_token_version):
+            logger.debug("Client token version changed during verification for user %s", user_id)
+            return None
+
+        from app.services.user_service import UserService
+
+        role = UserService.normalize_role(auth_user.get('role'))
+        if role == 'admin' and UserService.is_unsafe_bootstrap_password_hash(
+            str(auth_user.get('password_hash') or ''),
+        ):
+            logger.warning("Rejecting administrator session with an unsafe bootstrap password")
+            return None
+        if role not in ('admin', 'user', 'viewer'):
+            logger.warning("Rejecting user %s with invalid database role", user_id)
+            return None
+
+        # These values are deliberately separate from attacker-controlled JWT
+        # claims. Authorization middleware consumes only the database-backed
+        # fields populated after token/session validation succeeds.
+        payload['_verified_username'] = auth_user.get('username') or payload['sub']
+        payload['_verified_user_role'] = role
         return payload
     except jwt.ExpiredSignatureError:
         logger.debug("Token expired")
@@ -110,37 +218,70 @@ def verify_token(token: str) -> dict:
         return None
 
 
-def _verify_token_version(user_id: int, token_version: int) -> bool:
-    """
-    验证 token 版本是否与数据库中存储的版本匹配。
-    用于实现单一客户端登录（踢出重复登录）。
-    
-    Args:
-        user_id: 用户ID
-        token_version: Token中的版本号
-    
-    Returns:
-        True if version matches, False otherwise
-    """
+def _get_user_auth_state(user_id: int) -> dict:
+    """Load the authoritative session and authorization state for a user."""
     try:
         from app.utils.db import get_db_connection
+
         with get_db_connection() as db:
             cur = db.cursor()
             cur.execute(
-                "SELECT token_version FROM qd_users WHERE id = ?",
-                (user_id,)
+                """
+                SELECT username, role, status, token_version, password_hash
+                FROM qd_users WHERE id = ?
+                """,
+                (user_id,),
             )
             row = cur.fetchone()
             cur.close()
-            
+            return row
+    except Exception as e:
+        logger.error(f"_get_user_auth_state failed: {e}")
+        return None
+
+
+def _verify_token_version(user_id: int, token_version: int) -> bool:
+    """Verify the account-wide security version."""
+    row = _get_user_auth_state(user_id)
+    if not row:
+        return False
+    db_token_version = row.get('token_version')
+    if db_token_version is None:
+        db_token_version = 1
+    try:
+        return int(token_version) == int(db_token_version)
+    except (TypeError, ValueError):
+        return False
+
+
+def _verify_client_token_version(
+    user_id: int,
+    client_type: str,
+    client_token_version: int,
+) -> bool:
+    """Verify the version for one desktop or mobile session slot."""
+    try:
+        from app.utils.db import get_db_connection
+
+        with get_db_connection() as db:
+            cur = db.cursor()
+            cur.execute(
+                """
+                SELECT token_version
+                FROM qd_user_client_sessions
+                WHERE user_id = ? AND client_type = ?
+                """,
+                (user_id, client_type),
+            )
+            row = cur.fetchone()
+            cur.close()
             if not row:
                 return False
-            
-            db_token_version = row.get('token_version') or 1
-            return int(token_version) == int(db_token_version)
+            return int(client_token_version) == int(row.get('token_version') or 0)
+    except (TypeError, ValueError):
+        return False
     except Exception as e:
-        logger.error(f"_verify_token_version failed: {e}")
-        # 如果验证失败，为了安全起见，返回 False
+        logger.error(f"_verify_client_token_version failed: {e}")
         return False
 
 
@@ -178,10 +319,15 @@ def login_required(f):
         if not payload:
             return jsonify({'code': 401, 'msg': 'Token invalid or expired', 'data': None}), 401
         
-        # Store user info in flask.g
-        g.user = payload.get('sub')
+        verified_role = payload.get('_verified_user_role')
+        if verified_role not in ('admin', 'user', 'viewer'):
+            logger.warning("Verified token missing authoritative database role")
+            return jsonify({'code': 401, 'msg': 'Token invalid or expired', 'data': None}), 401
+
+        # Store only database-backed identity and authorization state in g.
+        g.user = payload.get('_verified_username')
         g.user_id = payload.get('user_id')
-        g.user_role = payload.get('role', 'user')
+        g.user_role = verified_role
         
         return f(*args, **kwargs)
         
@@ -202,16 +348,21 @@ def admin_required(f):
     return decorated
 
 
-def manager_required(f):
-    """
-    Decorator that requires manager or admin role.
-    Must be used after @login_required.
+def trading_required(f):
+    """Require a database-backed role that is allowed to trade.
+
+    This decorator must be applied after :func:`login_required`. Read-only
+    ``viewer`` users may inspect trading data, but cannot connect an
+    order-capable broker session or mutate orders and positions.
     """
     @wraps(f)
     def decorated(*args, **kwargs):
-        role = getattr(g, 'user_role', None)
-        if role not in ('admin', 'manager'):
-            return jsonify({'code': 403, 'msg': 'Manager access required', 'data': None}), 403
+        if not role_can_trade(getattr(g, 'user_role', None)):
+            return jsonify({
+                'code': 403,
+                'msg': 'Trading access required',
+                'data': None,
+            }), 403
         return f(*args, **kwargs)
     return decorated
 
@@ -259,7 +410,10 @@ def authenticate_legacy(username: str, password: str) -> dict:
     Legacy single-user authentication (for backward compatibility).
     Uses ADMIN_USER and ADMIN_PASSWORD from environment.
     """
-    if username == Config.ADMIN_USER and password == Config.ADMIN_PASSWORD:
+    configured_password = Config.ADMIN_PASSWORD
+    if not configured_password.strip() or configured_password == '123456':
+        return None
+    if username == Config.ADMIN_USER and password == configured_password:
         return {
             'user_id': 1,
             'username': username,

@@ -20,6 +20,13 @@ on:
       - '.spectral.yaml'
       - '.github/workflows/openapi-ci.yml'
 
+permissions:
+  contents: read
+
+concurrency:
+  group: openapi-ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   openapi:
     name: OpenAPI export, lint & diff
@@ -27,20 +34,22 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            backend_api_python/requirements-dev.txt
+            backend_api_python/requirements.lock
 
       - name: Install Python dependencies
         working-directory: ./backend_api_python
         run: |
-          python -m pip install --upgrade pip
-          grep -v "MetaTrader5" requirements.txt > /tmp/requirements_ci.txt
-          pip install -r /tmp/requirements_ci.txt
-          pip install pytest
+          python -m pip install --disable-pip-version-check --no-deps -r requirements.lock
+          python -m pip install --disable-pip-version-check -r requirements-dev.txt
 
       - name: Export OpenAPI spec
         working-directory: ./backend_api_python
@@ -59,12 +68,12 @@ jobs:
           echo "Committed openapi.yaml matches flask-smorest export."
 
       - name: Set up Node.js (Spectral + oasdiff)
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: '20'
 
       - name: Install Spectral CLI
-        run: npm install -g @stoplight/spectral-cli@6.15.1
+        run: npm install -g @stoplight/spectral-cli@6.16.1
 
       - name: Lint human Web API spec
         run: spectral lint docs/api/openapi.yaml --ruleset .spectral.yaml

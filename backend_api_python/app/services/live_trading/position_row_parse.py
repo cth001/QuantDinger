@@ -2,7 +2,27 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any, Dict
+
+
+def require_position_rows(rows, quantity_fields, symbols=("symbol",)):
+    """A malformed or partial response must never be reconciled as flat."""
+    if not isinstance(rows, list):
+        raise ValueError("positionOwnership.snapshotUnavailable")
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError("positionOwnership.snapshotUnavailable")
+        value = next((row[k] for k in quantity_fields if row.get(k) not in (None, "")), None)
+        try:
+            quantity = float(value)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError("positionOwnership.snapshotUnavailable") from None
+        if isinstance(value, bool) or not math.isfinite(quantity):
+            raise ValueError("positionOwnership.snapshotUnavailable")
+        if quantity and not any(str(row.get(k) or "").strip() for k in symbols):
+            raise ValueError("positionOwnership.snapshotUnavailable")
+    return rows
 
 
 def extract_signed_position_qty(item: Dict[str, Any]) -> float:
@@ -14,6 +34,7 @@ def extract_signed_position_qty(item: Dict[str, Any]) -> float:
         "posAmt",
         "currentQty",
         "volume",
+        "position_qty",
         "contracts",
         "total",
         "current_qty",
@@ -24,6 +45,8 @@ def extract_signed_position_qty(item: Dict[str, Any]) -> float:
         "equity",
         "cashBal",
         "qty",
+        "quantity",
+        "position",
         "availBal",
         "free",
         "available",
@@ -39,6 +62,14 @@ def extract_signed_position_qty(item: Dict[str, Any]) -> float:
 
 def infer_position_side_from_row(item: Dict[str, Any]) -> str:
     """Map heterogeneous exchange position rows to ``long`` / ``short``."""
+    # Gate dual / dual-plus position rows identify the leg in ``mode``.
+    # Their size must not be interpreted as a net-mode sign.
+    gate_mode = str(item.get("mode") or item.get("position_mode") or "").strip().lower()
+    if gate_mode in ("dual_short", "dual-plus-short", "dual_plus_short"):
+        return "short"
+    if gate_mode in ("dual_long", "dual-plus-long", "dual_plus_long"):
+        return "long"
+
     psu = str(item.get("positionSide") or item.get("position_side") or "").strip().upper()
     if psu == "SHORT":
         return "short"

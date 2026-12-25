@@ -21,7 +21,8 @@ Two reconciliation paths, tried in order:
 Env vars (preferred):
     ETHERSCAN_API_KEY        — V2 unified key (paid plan needed for BSC)
     ETHERSCAN_V2_BASE_URL    — V2 host override (default api.etherscan.io/v2/api)
-    BSC_RPC_URLS             — comma-separated BSC RPCs (fallback)
+    BSC_RPC_URLS             — comma-separated BSC RPCs (fallback; add API-key
+                               URLs here if your provider requires auth)
     ETH_RPC_URLS             — comma-separated ETH RPCs (fallback)
 
 Backward-compatible legacy env vars (used when no V2 key is set OR when
@@ -75,8 +76,10 @@ _RPC_URL_ENV: Dict[str, str] = {
 _DEFAULT_RPCS: Dict[str, List[str]] = {
     "BEP20": [
         "https://bsc-dataseed1.binance.org",
+        "https://bsc-dataseed2.binance.org",
+        "https://bsc-dataseed3.binance.org",
+        "https://bsc-dataseed4.binance.org",
         "https://bsc.publicnode.com",
-        "https://rpc.ankr.com/bsc",
     ],
     "ERC20": [
         "https://ethereum-rpc.publicnode.com",
@@ -214,6 +217,7 @@ def _scan_explorer(
     address: str,
     amount: Decimal,
     created_at: Optional[datetime],
+    token_meta=None,
 ) -> Tuple[WatcherResult, bool]:
     """Hit the Etherscan-style HTTP API.
 
@@ -223,7 +227,8 @@ def _scan_explorer(
     """
     spec = CHAIN_SPECS[chain]
     url, api_key, is_v2 = _resolve_endpoint(chain)
-    contract = _resolve_contract(chain)
+    token_meta = token_meta or {}
+    contract = token_meta.get("contract") or _resolve_contract(chain)
 
     if not api_key:
         # Both V2 and v1 hosts technically accept anonymous traffic but
@@ -231,7 +236,8 @@ def _scan_explorer(
         # so we still surface a clear "empty_result" downstream.
         logger.debug("%s watcher: no API key configured, using anonymous quota", chain)
 
-    target = int((amount * (Decimal(10) ** spec.decimals)).to_integral_value())
+    decimals = int(token_meta.get("decimals") or spec.decimals)
+    target = int((amount * (Decimal(10) ** decimals)).to_integral_value())
     ct = _parse_created_at(created_at)
     min_ts = int(ct.timestamp()) - 60 if ct else None  # explorers use seconds, not ms
 
@@ -271,6 +277,8 @@ def _scan_explorer(
         for it in items:
             scanned += 1
             try:
+                if str(it.get("hash") or "").lower() in (token_meta or {}).get("excluded_tx_hashes", ()):
+                    continue
                 if (it.get("to") or "").lower() != address.lower():
                     wrong_to += 1
                     continue
@@ -279,7 +287,7 @@ def _scan_explorer(
                     before_order += 1
                     continue
                 val = int(it.get("value") or 0)
-                if val < target - 1 or val > target + 1:
+                if val != target:
                     wrong_amount += 1
                     continue
                 transfer = IncomingTransfer(
@@ -337,16 +345,16 @@ def _rpc_call(url: str, method: str, params: List[Any], timeout: float = 12.0) -
 
 
 def _try_rpcs(urls: List[str], method: str, params: List[Any]) -> Tuple[Any, Optional[str], Optional[str]]:
-    """Try each URL in turn until one succeeds. Returns ``(result, used_url, last_err)``."""
-    last_err: Optional[str] = None
+    """Try each URL in turn until one succeeds. Returns ``(result, used_url, errors)``."""
+    errors: List[str] = []
     for url in urls:
         try:
             res = _rpc_call(url, method, params)
             return res, url, None
         except (requests.RequestException, ValueError, RuntimeError) as exc:
-            last_err = f"{url}:{type(exc).__name__}:{exc}"
+            errors.append(f"{url}:{type(exc).__name__}:{exc}")
             logger.debug("RPC call failed on %s: %s", url, exc)
-    return None, None, last_err
+    return None, None, " | ".join(errors[-5:]) if errors else None
 
 
 def _address_to_topic(address: str) -> str:
@@ -362,6 +370,7 @@ def _scan_rpc(
     address: str,
     amount: Decimal,
     created_at: Optional[datetime],
+    token_meta=None,
 ) -> WatcherResult:
     """Search USDT Transfer logs on a public RPC.
 
@@ -378,12 +387,14 @@ def _scan_rpc(
          further back without losing reach.
     """
     spec = CHAIN_SPECS[chain]
-    contract = _resolve_contract(chain)
+    token_meta = token_meta or {}
+    contract = token_meta.get("contract") or _resolve_contract(chain)
     urls = _rpc_endpoints(chain)
     if not urls:
         return None, f"{chain.lower()}_rpc_no_endpoints"
 
-    target = int((amount * (Decimal(10) ** spec.decimals)).to_integral_value())
+    decimals = int(token_meta.get("decimals") or spec.decimals)
+    target = int((amount * (Decimal(10) ** decimals)).to_integral_value())
 
     # 1) latest block
     blk_hex, _, err = _try_rpcs(urls, "eth_blockNumber", [])
@@ -452,9 +463,11 @@ def _scan_rpc(
         for log in logs:
             scanned += 1
             try:
+                if str(log.get("transactionHash") or "").lower() in (token_meta or {}).get("excluded_tx_hashes", ()):
+                    continue
                 data = log.get("data") or "0x0"
                 val = int(data, 16)
-                if val < target - 1 or val > target + 1:
+                if val != target:
                     wrong_amount += 1
                     continue
                 topics = log.get("topics") or []
@@ -499,7 +512,7 @@ def _scan_rpc(
 
 
 def _make_finder(chain: str):
-    def find_incoming(address: str, amount: Decimal, created_at: Optional[datetime]) -> WatcherResult:
+    def find_incoming(address: str, amount: Decimal, created_at: Optional[datetime], token_meta=None) -> WatcherResult:
         address = (address or "").strip()
         if not address or amount <= 0:
             return None, "bad_args"
@@ -508,7 +521,7 @@ def _make_finder(chain: str):
         # friends) go straight to RPC. This avoids one wasted round-trip
         # per scan and keeps reconcile logs free of noisy paid-tier errors.
         if _prefer_rpc(chain):
-            return _scan_rpc(chain, address, amount, created_at)
+            return _scan_rpc(chain, address, amount, created_at, token_meta)
 
         # Explorer-first path (ERC20 by default; or BEP20 when the
         # operator opted in via BEP20_PREFER_EXPLORER=true).
@@ -516,7 +529,7 @@ def _make_finder(chain: str):
         explorer_result: WatcherResult = (None, "")
         paid_blocked = False
         if api_key:
-            explorer_result, paid_blocked = _scan_explorer(chain, address, amount, created_at)
+            explorer_result, paid_blocked = _scan_explorer(chain, address, amount, created_at, token_meta)
             tx, note = explorer_result
             if tx is not None:
                 return tx, note
@@ -529,7 +542,7 @@ def _make_finder(chain: str):
         # RPC fallback when the explorer is unreachable or rejected our
         # request (paid-tier / V2-only). Also covers the "no API key
         # configured" path.
-        rpc_tx, rpc_note = _scan_rpc(chain, address, amount, created_at)
+        rpc_tx, rpc_note = _scan_rpc(chain, address, amount, created_at, token_meta)
         if rpc_tx is not None:
             return rpc_tx, rpc_note
         if api_key and explorer_result[1]:

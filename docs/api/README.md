@@ -24,7 +24,7 @@ If you see `process is not defined`, refresh after pulling the latest `index.htm
 
 ## Conventions
 
-See [`../API_CONVENTIONS.md`](../API_CONVENTIONS.md) for envelopes, auth, and Public/Internal tiers.
+See [`../architecture/API_CONVENTIONS.md`](../architecture/API_CONVENTIONS.md) for envelopes, auth, and Public/Internal tiers.
 
 ## Agent API
 
@@ -37,6 +37,8 @@ cd backend_api_python
 pip install -r requirements.txt
 python scripts/export_openapi.py
 ```
+
+Commit the regenerated `docs/api/openapi.yaml`; CI exports the application schema again and rejects any drift.
 
 ## Local interactive docs
 

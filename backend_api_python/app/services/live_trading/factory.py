@@ -2,16 +2,15 @@
 Factory for direct exchange clients.
 
 Supports:
-- Crypto exchanges: Binance, OKX, Bitget, Bybit, Coinbase, Kraken, Gate, HTX
-- Traditional brokers: Interactive Brokers (IBKR) for US stocks
-- Forex brokers: MetaTrader 5 (MT5)
+- Crypto exchanges: Binance, OKX, Bitget, Bybit, Gate, HTX
+- Traditional brokers: Interactive Brokers (IBKR), Alpaca, Tiger Brokers, and Webull
 """
 
 from __future__ import annotations
 
 import logging
 import os
-from typing import Any, Dict, Optional, Union
+from typing import Any, Dict, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -19,22 +18,19 @@ from app.services.live_trading.base import BaseRestClient, LiveTradingError
 from app.services.live_trading.binance import BinanceFuturesClient
 from app.services.live_trading.binance_spot import BinanceSpotClient
 from app.services.live_trading.okx import OkxClient
-from app.services.live_trading.bitget import BitgetMixClient
-from app.services.live_trading.bitget_spot import BitgetSpotClient
+from app.services.live_trading.bitget_compat import (
+    BitgetCompatibleMixClient,
+    BitgetCompatibleSpotClient,
+)
+from app.services.live_trading.bitget_reality import BitgetRealityClient
 from app.services.live_trading.bybit import BybitClient
-from app.services.live_trading.coinbase_exchange import CoinbaseExchangeClient
-from app.services.live_trading.kraken import KrakenClient
-from app.services.live_trading.kraken_futures import KrakenFuturesClient
-from app.services.live_trading.gate import GateSpotClient, GateUsdtFuturesClient
+from app.services.live_trading.gate import GateSpotClient, GateStockClient, GateUsdtFuturesClient
 from app.services.live_trading.htx import HtxClient
+from app.utils.trading_venue_visibility import is_trading_venue_enabled
 
 # Lazy import IBKR to avoid ImportError if ib_insync not installed
 IBKRClient = None
 IBKRConfig = None
-
-# Lazy import MT5 to avoid ImportError if MetaTrader5 not installed
-MT5Client = None
-MT5Config = None
 
 # Lazy import Alpaca to avoid ImportError if alpaca-py not installed
 AlpacaClient = None
@@ -68,11 +64,103 @@ EXCHANGE_CONFIG_ROOT_OVERLAY_KEYS = (
     "network",
     "environment",
     "env",
+    "market_scope",
+    "marketScope",
     "base_url",
     "baseUrl",
     "futures_base_url",
     "futuresBaseUrl",
 )
+
+
+def _truthy(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return int(value) == 1
+    return str(value or "").strip().lower() in ("true", "1", "yes", "on")
+
+
+def exchange_trading_environment(cfg: Dict[str, Any], exchange_id: str = "") -> str:
+    """Return the canonical credential environment: live, demo, or testnet."""
+    if not isinstance(cfg, dict):
+        return "live"
+    ex = str(exchange_id or cfg.get("exchange_id") or cfg.get("exchangeId") or "").strip().lower()
+    raw = str(cfg.get("environment") or cfg.get("network") or cfg.get("env") or "").strip().lower()
+    if raw in ("live", "mainnet", "production", "prod", "real"):
+        environment = "live"
+    elif raw in ("demo", "paper", "simulate", "simulation", "simulated"):
+        environment = "demo"
+    elif raw in ("testnet", "sandbox", "test"):
+        environment = "testnet"
+    elif raw:
+        return raw
+    else:
+        legacy_demo = any(
+            _truthy(cfg.get(key))
+            for key in (
+                "enable_demo_trading",
+                "enableDemoTrading",
+                "simulated_trading",
+                "simulatedTrading",
+                "use_testnet",
+                "is_testnet",
+                "isTestnet",
+                "sandbox",
+                "paper_trading",
+                "paperTrading",
+                "paper",
+                "is_paper",
+                "demo",
+                "testnet",
+            )
+        )
+        if ex == "alpaca" and not any(
+            key in cfg for key in ("paper", "is_paper", "enable_demo_trading", "enableDemoTrading")
+        ):
+            legacy_demo = legacy_demo or _get(cfg, "api_key", "apiKey").upper().startswith("PK")
+        if not legacy_demo:
+            return "live"
+        environment = "testnet" if ex == "gate" else "demo"
+
+    if ex == "gate" and environment == "demo":
+        return "testnet"
+    if ex in ("okx", "bitget") and environment == "testnet":
+        return "demo"
+    return environment
+
+
+def exchange_market_scope(cfg: Dict[str, Any]) -> str:
+    raw = str(cfg.get("market_scope") or cfg.get("marketScope") or "both").strip().lower()
+    if raw in ("future", "futures", "perp", "perpetual", "contract", "contracts"):
+        return "swap"
+    if raw in ("spot", "swap", "both"):
+        return raw
+    return raw
+
+
+def validate_exchange_environment(exchange_id: str, environment: str, market_scope: str = "both") -> None:
+    ex = str(exchange_id or "").strip().lower()
+    env = str(environment or "live").strip().lower()
+    scope = str(market_scope or "both").strip().lower()
+    allowed = {
+        "binance": {"live", "demo"},
+        "okx": {"live", "demo"},
+        "bitget": {"live", "demo"},
+        "bybit": {"live", "demo"},
+        "gate": {"live", "testnet"},
+        "htx": {"live"},
+        "alpaca": {"live", "demo"},
+        "tiger": {"live", "demo"},
+        "webull": {"live", "testnet"},
+        "forthright": {"live", "testnet"},
+    }
+    if env not in allowed.get(ex, {"live"}):
+        if ex == "htx" and env != "live":
+            raise LiveTradingError("HTX_DEMO_NOT_SUPPORTED")
+        raise LiveTradingError("UNSUPPORTED_TRADING_ENVIRONMENT")
+    if scope not in ("spot", "swap", "both"):
+        raise LiveTradingError("INVALID_CREDENTIAL_MARKET_SCOPE")
 
 
 def merge_root_exchange_config_overlay(*, root: Dict[str, Any], exchange_config: Dict[str, Any]) -> Dict[str, Any]:
@@ -86,7 +174,7 @@ def merge_root_exchange_config_overlay(*, root: Dict[str, Any], exchange_config:
     return out
 
 
-def exchange_demo_mode_enabled(cfg: Dict[str, Any]) -> bool:
+def _legacy_exchange_demo_mode_enabled(cfg: Dict[str, Any]) -> bool:
     """
     Whether config indicates demo / testnet / simulated / paper mode for live-trading clients.
 
@@ -125,14 +213,20 @@ def exchange_demo_mode_enabled(cfg: Dict[str, Any]) -> bool:
     return False
 
 
+def exchange_demo_mode_enabled(cfg: Dict[str, Any]) -> bool:
+    return exchange_trading_environment(cfg) != "live"
+
+
 def _demo_enabled(cfg: Dict[str, Any]) -> bool:
     return exchange_demo_mode_enabled(cfg)
 
 
-def create_client(exchange_config: Dict[str, Any], *, market_type: str = "swap") -> BaseRestClient:
+def create_client(exchange_config: Dict[str, Any], *, market_type: str = "swap", user_id: int | None = None) -> BaseRestClient:
     if not isinstance(exchange_config, dict):
         raise LiveTradingError("Invalid exchange_config")
     exchange_id = _get(exchange_config, "exchange_id", "exchangeId").lower()
+    if not is_trading_venue_enabled(exchange_id):
+        raise LiveTradingError("TRADING_VENUE_DISABLED")
     api_key = _get(exchange_config, "api_key", "apiKey")
     secret_key = _get(exchange_config, "secret_key", "secret")
     passphrase = _get(exchange_config, "passphrase", "password")
@@ -141,61 +235,72 @@ def create_client(exchange_config: Dict[str, Any], *, market_type: str = "swap")
     if mt in ("futures", "future", "perp", "perpetual"):
         mt = "swap"
 
-    is_demo = _demo_enabled(exchange_config)
+    environment = exchange_trading_environment(exchange_config, exchange_id)
+    if environment not in ("live", "demo", "testnet"):
+        raise LiveTradingError("UNSUPPORTED_TRADING_ENVIRONMENT")
+    is_demo = environment != "live"
+    market_scope = exchange_market_scope(exchange_config)
+    validate_exchange_environment(exchange_id, environment, market_scope)
+    if market_scope != "both" and market_scope != mt:
+        raise LiveTradingError("CREDENTIAL_MARKET_SCOPE_MISMATCH")
 
     if exchange_id == "binance":
-        spot_broker_id = _get(exchange_config, "spot_broker_id", "spotBrokerId", "broker_id", "brokerId") or "A2NAPZAC"
-        futures_broker_id = _get(exchange_config, "futures_broker_id", "futuresBrokerId", "broker_id", "brokerId") or "HBpUbQjT"
         if mt == "spot":
-            # Binance Spot Testnet: https://testnet.binance.vision (official)
-            default_url = "https://testnet.binance.vision" if is_demo else "https://api.binance.com"
-            base_url = _get(exchange_config, "base_url", "baseUrl") or default_url
-            return BinanceSpotClient(api_key=api_key, secret_key=secret_key, base_url=base_url, enable_demo_trading=is_demo, broker_id=spot_broker_id)
+            default_url = "https://demo-api.binance.com" if is_demo else "https://api.binance.com"
+            base_url = default_url if is_demo else (_get(exchange_config, "base_url", "baseUrl") or default_url)
+            return BinanceSpotClient(api_key=api_key, secret_key=secret_key, base_url=base_url, enable_demo_trading=is_demo)
         # Default to USDT-M futures
-        # Binance Futures Testnet: https://testnet.binancefuture.com (official)
-        default_url = "https://testnet.binancefuture.com" if is_demo else "https://fapi.binance.com"
-        base_url = _get(exchange_config, "base_url", "baseUrl") or default_url
-        return BinanceFuturesClient(api_key=api_key, secret_key=secret_key, base_url=base_url, enable_demo_trading=is_demo, broker_id=futures_broker_id)
+        # Binance USD-M Futures demo REST endpoint.
+        default_url = "https://demo-fapi.binance.com" if is_demo else "https://fapi.binance.com"
+        base_url = default_url if is_demo else (_get(exchange_config, "base_url", "baseUrl") or default_url)
+        return BinanceFuturesClient(api_key=api_key, secret_key=secret_key, base_url=base_url, enable_demo_trading=is_demo)
     if exchange_id == "okx":
-        base_url = _get(exchange_config, "base_url", "baseUrl") or "https://www.okx.com"
-        broker_code = "56fa80b0ce8cBCDE"
+        base_url = "https://openapi.okx.com" if is_demo else (_get(exchange_config, "base_url", "baseUrl") or "https://openapi.okx.com")
         return OkxClient(
             api_key=api_key,
             secret_key=secret_key,
             passphrase=passphrase,
             base_url=base_url,
-            broker_code=broker_code,
             simulated_trading=is_demo,
         )
     if exchange_id == "bitget":
         # Bitget simulated trading uses the same REST host; keys must be created in Bitget demo trading.
         base_url = _get(exchange_config, "base_url", "baseUrl") or "https://api.bitget.com"
         if mt == "spot":
-            channel_api_code = _get(exchange_config, "channel_api_code", "channelApiCode") or "qvz9x"
-            return BitgetSpotClient(
+            if str(exchange_config.get("api_family") or "").strip().lower() == "reality":
+                return BitgetRealityClient(
+                    api_key=api_key,
+                    secret_key=secret_key,
+                    passphrase=passphrase,
+                    base_url=base_url,
+                    simulated_trading=is_demo,
+                    instrument_id=_get(exchange_config, "instrument_id", "instrumentId"),
+                )
+            return BitgetCompatibleSpotClient(
                 api_key=api_key,
                 secret_key=secret_key,
                 passphrase=passphrase,
                 base_url=base_url,
-                channel_api_code=channel_api_code,
                 simulated_trading=is_demo,
+                account_mode=_get(exchange_config, "bitget_account_mode", "bitgetAccountMode") or "auto",
             )
-        channel_api_code = _get(exchange_config, "channel_api_code", "channelApiCode") or "qvz9x"
-        return BitgetMixClient(
+        return BitgetCompatibleMixClient(
             api_key=api_key,
             secret_key=secret_key,
             passphrase=passphrase,
             base_url=base_url,
-            channel_api_code=channel_api_code,
             simulated_trading=is_demo,
+            account_mode=_get(exchange_config, "bitget_account_mode", "bitgetAccountMode") or "auto",
         )
 
     if exchange_id == "bybit":
-        default_bybit = "https://api-testnet.bybit.com" if is_demo else "https://api.bybit.com"
-        base_url = _get(exchange_config, "base_url", "baseUrl") or default_bybit
+        if environment == "demo":
+            default_bybit = "https://api-demo.bybit.com"
+        else:
+            default_bybit = "https://api.bybit.com"
+        base_url = default_bybit if is_demo else (_get(exchange_config, "base_url", "baseUrl") or default_bybit)
         category = "spot" if mt == "spot" else "linear"
         recv_window_ms = int(exchange_config.get("recv_window_ms") or exchange_config.get("recvWindow") or 12000)
-        broker_referer = _get(exchange_config, "bybit_referer", "broker_referer", "brokerReferer") or "Ri001020"
         hedge_mode_raw = exchange_config.get("hedge_mode")
         if hedge_mode_raw is None:
             hedge_mode_raw = exchange_config.get("hedgeMode")
@@ -212,78 +317,83 @@ def create_client(exchange_config: Dict[str, Any], *, market_type: str = "swap")
             base_url=base_url,
             category=category,
             recv_window_ms=recv_window_ms,
-            broker_referer=broker_referer,
             hedge_mode=hedge_mode,
         )
 
-    if exchange_id in ("coinbaseexchange", "coinbase_exchange"):
-        default_cb = "https://api-public.sandbox.exchange.coinbase.com" if is_demo else "https://api.exchange.coinbase.com"
-        base_url = _get(exchange_config, "base_url", "baseUrl") or default_cb
-        if mt != "spot":
-            raise LiveTradingError("CoinbaseExchange only supports spot market_type in this project")
-        return CoinbaseExchangeClient(api_key=api_key, secret_key=secret_key, passphrase=passphrase, base_url=base_url)
-
-    if exchange_id == "kraken":
-        base_url = _get(exchange_config, "base_url", "baseUrl") or "https://api.kraken.com"
-        if mt == "spot":
-            # Kraken spot REST has no separate public sandbox URL; use demo keys on production API if offered by Kraken.
-            return KrakenClient(api_key=api_key, secret_key=secret_key, base_url=base_url)
-        fut_default = "https://demo-futures.kraken.com" if is_demo else "https://futures.kraken.com"
-        fut_url = _get(exchange_config, "futures_base_url", "futuresBaseUrl") or fut_default
-        return KrakenFuturesClient(api_key=api_key, secret_key=secret_key, base_url=fut_url)
-
     if exchange_id == "gate":
-        gate_channel_id = _get(exchange_config, "gate_channel_id", "gateChannelId") or "dinger"
         if mt == "spot":
-            default_gate = "https://api-testnet.gateio.ws" if is_demo else "https://api.gateio.ws"
-            base_url = _get(exchange_config, "base_url", "baseUrl") or default_gate
-            return GateSpotClient(api_key=api_key, secret_key=secret_key, base_url=base_url, channel_id=gate_channel_id)
-        default_fut = "https://fx-api-testnet.gateio.ws" if is_demo else "https://fx-api.gateio.ws"
-        base_url = _get(exchange_config, "base_url", "baseUrl") or default_fut
-        return GateUsdtFuturesClient(api_key=api_key, secret_key=secret_key, base_url=base_url, channel_id=gate_channel_id)
+            default_gate = "https://api-testnet.gateapi.io" if is_demo else "https://api.gateio.ws"
+            base_url = default_gate if is_demo else (_get(exchange_config, "base_url", "baseUrl") or default_gate)
+            if str(exchange_config.get("api_family") or "").strip().lower() == "stock":
+                if is_demo:
+                    raise LiveTradingError("strategyV2.gateStockTestnetUnsupported")
+                return GateStockClient(
+                    api_key=api_key,
+                    secret_key=secret_key,
+                    base_url=base_url,
+                    product_meta=exchange_config.get("instrument_product_meta") or {},
+                )
+            return GateSpotClient(api_key=api_key, secret_key=secret_key, base_url=base_url)
+        default_fut = "https://api-testnet.gateapi.io" if is_demo else "https://fx-api.gateio.ws"
+        base_url = default_fut if is_demo else (_get(exchange_config, "base_url", "baseUrl") or default_fut)
+        return GateUsdtFuturesClient(api_key=api_key, secret_key=secret_key, base_url=base_url)
 
     if exchange_id == "htx":
-        if is_demo and not (_get(exchange_config, "base_url", "baseUrl") or _get(exchange_config, "futures_base_url", "futuresBaseUrl")):
-            raise LiveTradingError("HTX demo/testnet is not configured in this project yet. Please disable demo mode or provide explicit testnet base_url/futures_base_url.")
         spot_url = _get(exchange_config, "base_url", "baseUrl") or "https://api.htx.com"
         futures_url = _get(exchange_config, "futures_base_url", "futuresBaseUrl") or "https://api.hbdm.com"
-        broker_id = _get(exchange_config, "broker_id", "brokerId") or "AA7b890547"
         return HtxClient(
             api_key=api_key,
             secret_key=secret_key,
             base_url=spot_url,
             futures_base_url=futures_url,
             market_type=mt,
-            broker_id=broker_id,
+            margin_mode=_get(exchange_config, "margin_mode", "marginMode") or "cross",
         )
 
     # Traditional brokers (IBKR for US stocks only)
     if exchange_id == "ibkr":
         # Note: Market category validation should be done at the caller level
         # This factory only creates clients based on exchange_id
-        return create_ibkr_client(exchange_config)
-
-    # Forex brokers (MT5 for Forex only)
-    if exchange_id == "mt5":
-        # Note: Market category validation should be done at the caller level
-        # This factory only creates clients based on exchange_id
-        return create_mt5_client(exchange_config)
+        return create_ibkr_client(exchange_config, user_id=user_id)
 
     # Alpaca: REST broker for US stocks + crypto (no local terminal needed).
     # Caller is responsible for validating market_category in (USStock, Crypto).
     if exchange_id == "alpaca":
-        return create_alpaca_client(exchange_config)
+        return create_alpaca_client({**exchange_config, "paper": is_demo}, user_id=user_id)
+
+    if exchange_id == "forthright":
+        from app.services.openapi_brokers import ForthrightClient, ForthrightConfig
+        from app.services.openapi_brokers.forthright_authorization import bind_authorization_observer
+        from app.services.live_trading.leg_context import credential_id_from_exchange_config
+        if exchange_config.get("account_type") == "futures" or exchange_config.get("market_category") == "Futures":
+            raise LiveTradingError("strategyV2.liveMarketUnsupported")
+        config = {key: exchange_config[key] for key in ForthrightConfig.__dataclass_fields__ if key in exchange_config}
+        config["environment"] = "sandbox" if is_demo else "live"
+        client = ForthrightClient(ForthrightConfig(**config), strategy_units=True)
+        bind_authorization_observer(client, user_id=user_id,
+                                    credential_id=credential_id_from_exchange_config(exchange_config))
+        client.connect()
+        return client
+
+    if exchange_id == "tiger":
+        return create_tiger_client({**exchange_config, "environment": "paper" if is_demo else "live"})
+
+    if exchange_id == "webull":
+        return create_webull_client({**exchange_config, "environment": "sandbox" if is_demo else "live"})
 
     raise LiveTradingError(f"Unsupported exchange_id: {exchange_id}")
 
 
-def create_ibkr_client(exchange_config: Dict[str, Any]):
+def create_ibkr_client(exchange_config: Dict[str, Any], *, user_id: int | None = None, shared_session: bool = True):
     """
     Create IBKR client for US stock trading.
 
+    user_id must come from persisted ownership in workers. HTTP requests use
+    the authenticated identity and reject a conflicting explicit user_id.
+
     exchange_config should contain:
     - ibkr_host: TWS/Gateway host (default: 127.0.0.1)
-    - ibkr_port: TWS/Gateway port (default: 7497 = TWS Paper; TWS Live default is 7496)
+    - ibkr_port: TWS/Gateway port (default 7497 = TWS Paper per IB; Live TWS default 7496)
     - ibkr_client_id: Client ID (see below — must not collide with /api/ibkr UI)
     - ibkr_account: Account ID (optional, auto-select if empty)
 
@@ -293,6 +403,10 @@ def create_ibkr_client(exchange_config: Dict[str, Any]):
     (and vice versa).
     """
     global IBKRClient, IBKRConfig
+
+    from app.utils.local_brokers import require_local_desktop_brokers_allowed
+
+    owner_user_id = require_local_desktop_brokers_allowed(user_id)
 
     # Lazy import to avoid ImportError if ib_insync not installed
     if IBKRClient is None or IBKRConfig is None:
@@ -328,9 +442,12 @@ def create_ibkr_client(exchange_config: Dict[str, Any]):
         client_id=client_id,
         account=account,
         readonly=False,
+        owner_user_id=owner_user_id,
     )
 
-    client = IBKRClient(config)
+    from app.services.ibkr_trading.session import prepared_session
+    # The execution stream owns its own event loop and callback connection.
+    client = prepared_session(config, IBKRClient) if shared_session else IBKRClient(config)
 
     # Connect immediately (IBKR requires active connection)
     if not client.connect():
@@ -339,81 +456,7 @@ def create_ibkr_client(exchange_config: Dict[str, Any]):
     return client
 
 
-def create_mt5_client(exchange_config: Dict[str, Any]):
-    """
-    Create MT5 client for forex trading.
-
-    exchange_config should contain:
-    - mt5_login: MT5 account number
-    - mt5_password: MT5 password
-    - mt5_server: Broker server name (e.g., "ICMarkets-Demo")
-    - mt5_terminal_path: Optional path to terminal64.exe
-    - market_category: Must be "Forex" (validated)
-    
-    Note: MT5 is ONLY for Forex trading, not for Crypto or Stocks.
-    """
-    global MT5Client, MT5Config
-
-    # Validate market category - MT5 is ONLY for Forex
-    market_category = str(exchange_config.get("market_category") or "").strip()
-    if market_category and market_category != "Forex":
-        raise LiveTradingError(
-            f"MT5 can only be used for Forex trading, but market_category is '{market_category}'. "
-            f"MT5 does not support Crypto or Stock trading. Please use MT5 only with Forex market."
-        )
-
-    # Lazy import to avoid ImportError if MetaTrader5 not installed
-    if MT5Client is None or MT5Config is None:
-        try:
-            from app.services.mt5_trading import MT5Client as _MT5Client, MT5Config as _MT5Config
-            MT5Client = _MT5Client
-            MT5Config = _MT5Config
-        except ImportError:
-            raise LiveTradingError(
-                "MT5 trading requires MetaTrader5 library. Run: pip install MetaTrader5\n"
-                "Note: This library only works on Windows."
-            )
-
-    # Handle login as int (may come as string from JSON)
-    login_raw = exchange_config.get("mt5_login") or 0
-    try:
-        login = int(login_raw) if login_raw else 0
-    except (ValueError, TypeError):
-        # Try converting string to int
-        try:
-            login = int(str(login_raw).strip())
-        except (ValueError, TypeError):
-            login = 0
-    
-    password = str(exchange_config.get("mt5_password") or "").strip()
-    server = str(exchange_config.get("mt5_server") or "").strip()
-    terminal_path = str(exchange_config.get("mt5_terminal_path") or "").strip()
-
-    if not login or not password or not server:
-        raise LiveTradingError("MT5 requires login, password, and server")
-
-    config = MT5Config(
-        login=login,
-        password=password,
-        server=server,
-        terminal_path=terminal_path,
-    )
-
-    client = MT5Client(config)
-
-    # Connect immediately
-    if not client.connect():
-        raise LiveTradingError(
-            "Failed to connect to MT5 terminal. Please check:\n"
-            "1. MT5 terminal is running\n"
-            "2. Credentials are correct\n"
-            "3. You are on Windows"
-        )
-
-    return client
-
-
-def create_alpaca_client(exchange_config: Dict[str, Any]):
+def create_alpaca_client(exchange_config: Dict[str, Any], *, user_id=None):
     """
     Create Alpaca client for US stock + crypto trading.
 
@@ -421,11 +464,10 @@ def create_alpaca_client(exchange_config: Dict[str, Any]):
     - api_key:    Alpaca API key (PK*=paper, AK*=live)
     - secret_key: Alpaca API secret
     - paper:      Boolean (default True). 'true'/'false' strings also accepted.
-    - base_url:   Optional explicit URL override (otherwise paper/live decides)
+    - base_url:   Optional official Alpaca URL retained for stored-config compatibility
 
-    Unlike IBKR/MT5, Alpaca is stateless REST — no terminal/gateway needed,
-    so it's the recommended USStock broker on cloud / SaaS deployments where
-    ALLOW_LOCAL_DESKTOP_BROKERS is false.
+    Unlike IBKR, Alpaca is stateless REST — no terminal/gateway needed,
+    so it's the recommended USStock broker on cloud / SaaS deployments.
     """
     global AlpacaClient, AlpacaConfig
 
@@ -453,7 +495,7 @@ def create_alpaca_client(exchange_config: Dict[str, Any]):
     else:
         paper = api_key.upper().startswith("PK")
 
-    base_url = _get(exchange_config, "base_url", "baseUrl") or None
+    base_url = "https://paper-api.alpaca.markets" if paper else (_get(exchange_config, "base_url", "baseUrl") or None)
 
     config = AlpacaConfig(
         api_key=api_key,
@@ -462,7 +504,8 @@ def create_alpaca_client(exchange_config: Dict[str, Any]):
         base_url=base_url,
     )
 
-    client = AlpacaClient(config)
+    from app.services.alpaca_trading.prepared import prepared_client
+    client = prepared_client(config, scope=user_id, client_class=AlpacaClient)
     if not client.connect():
         raise LiveTradingError(
             "Failed to connect to Alpaca (REST trading API). Check api_key/secret, "
@@ -470,6 +513,51 @@ def create_alpaca_client(exchange_config: Dict[str, Any]):
             "HTTP 400 'invalid syntax' on market-data WebSocket is usually a bad "
             "auth/subscribe JSON or symbol (use BTC/USD not BTC/USDT for crypto)."
         )
+    return client
+
+
+def create_tiger_client(exchange_config: Dict[str, Any]):
+    from app.services.openapi_brokers import TigerClient, TigerConfig
+
+    tiger_id = _get(exchange_config, "tiger_id", "tigerId")
+    account_id = _get(exchange_config, "account_id", "accountId")
+    private_key = _get(exchange_config, "private_key", "privateKey")
+    if not tiger_id or not account_id or not private_key:
+        raise LiveTradingError("brokerAccounts.credentialsRequired")
+    environment = str(exchange_config.get("environment") or "live").strip().lower()
+    if environment in ("demo", "testnet"):
+        environment = "paper"
+    client = TigerClient(TigerConfig(
+        tiger_id=tiger_id,
+        account_id=account_id,
+        private_key=private_key,
+        license=str(_get(exchange_config, "license") or ""),
+        environment=environment,
+    ))
+    if not client.connect():
+        raise LiveTradingError("brokerAccounts.connectFailed")
+    return client
+
+
+def create_webull_client(exchange_config: Dict[str, Any]):
+    from app.services.openapi_brokers import WebullClient, WebullConfig
+
+    app_key = _get(exchange_config, "app_key", "appKey")
+    app_secret = _get(exchange_config, "app_secret", "appSecret", "secret_key", "secret")
+    if not app_key or not app_secret:
+        raise LiveTradingError("brokerAccounts.credentialsRequired")
+    environment = str(exchange_config.get("environment") or "live").strip().lower()
+    if environment in ("testnet", "demo", "paper"):
+        environment = "sandbox"
+    client = WebullClient(WebullConfig(
+        app_key=app_key,
+        app_secret=app_secret,
+        access_token=_get(exchange_config, "access_token", "accessToken"),
+        environment=environment,
+        account_id=_get(exchange_config, "account_id", "accountId"),
+    ))
+    if not client.connect():
+        raise LiveTradingError("brokerAccounts.connectFailed")
     return client
 
 
